@@ -136,3 +136,7 @@ What it was doing at the time gets most of the credit or blame, and what it did 
 | `bin/spiderctl.rs` | Command line |
 
 `cargo build --release` builds both programs. `cargo test` and `cargo run --example film_strip` (preview PNGs in /tmp) also work off Windows.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

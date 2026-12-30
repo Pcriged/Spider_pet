@@ -2,6 +2,7 @@
 name = "spider"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "A desktop jumping spider that acts out an AI agent's mouse and keyboard actions"
 
 [lib]
