@@ -205,6 +205,7 @@ impl Teacher {
 }
 
 /// Something it did lately, whose outcome is still coming in.
+#[derive(Clone)]
 struct Recent {
     x: Input,
     since_begin: f32,
@@ -247,6 +248,7 @@ pub struct Webs {
     pub lately: f32,
 }
 
+#[derive(Clone)]
 pub struct Brain {
     born: Vec<Net>,
     heads: Vec<Net>,
@@ -503,7 +505,14 @@ impl Brain {
         self.memory.iter_mut().flat_map(std::mem::take).collect()
     }
 
-    pub fn save(&mut self, file: &Path) -> std::io::Result<()> {
+    /// A copy as it would be written down now, with what it did so far settled. It goes on itself
+    /// as if nothing had happened.
+    pub fn settled(&self, rng: &mut Rng) -> Self {
+        let mut copy = self.clone();
+        copy.close_the_day(rng);
+        copy
+    }
+    pub fn bytes(&self) -> Vec<u8> {
         let mut out = header();
         write_nets(&mut out, &self.heads);
         let t = &self.tally;
@@ -532,9 +541,12 @@ impl Brain {
         for n in [w.secs, w.longest, w.last, w.lately] {
             out.extend(n.to_le_bytes());
         }
+        out
+    }
+    pub fn save(&mut self, file: &Path) -> std::io::Result<()> {
         // Never half a brain, even if the power goes.
         let fresh = file.with_extension("new");
-        std::fs::write(&fresh, out)?;
+        std::fs::write(&fresh, self.bytes())?;
         std::fs::rename(&fresh, file)?;
         self.changed = false;
         Ok(())
@@ -546,6 +558,10 @@ impl Brain {
             brain = old;
         }
         brain
+    }
+    /// One that was written down with `bytes`, here or elsewhere. None if it is no sound brain.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::read(bytes, Self::hatch().born).filter(|b| b.heads.iter().flat_map(|n| &n.w).all(|w| w.abs() < 100.0))
     }
     fn read(bytes: &[u8], born: Vec<Net>) -> Option<Self> {
         let mut brain = Self::with(born);

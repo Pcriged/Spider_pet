@@ -31,6 +31,12 @@ const HELP: &str = r#"Talk to the desktop spider.
   spider popups                       whose notifications it has learned to leave alone
   spider check [cpu | gpu | memory | battery | disk]
                                       come and tell how the PC is doing
+  spider profile                      the personalities that are saved: what it learned, and its looks
+  spider profile save <name>          keep it as it is now
+  spider profile load <name>          make it that one; what it is now is kept too
+  spider profile back                 return to what it was before that
+  spider profile new                  start over with nothing but instincts, and see what becomes of it
+  spider profile delete <name>
   spider forget                       lose all it has learned about you
   spider climb | hang | fly | wave | hop | home | sleep | stop
   spider start | quit | status
@@ -41,6 +47,51 @@ const HELP: &str = r#"Talk to the desktop spider.
   spiderctl install                   make "spider" and "charlotte" work in every terminal
   spiderctl uninstall
   spiderctl agent <working|done|needs> [text]     for agent hooks"#;
+
+/// What `spider profile ...` asks for; None if it makes no sense, and no wish for the list.
+fn wish(words: &[&str]) -> Option<Option<Value>> {
+    let name = words.get(1..).map(|w| w.join(" ")).filter(|n| !n.is_empty());
+    Some(match (words.first().copied(), name) {
+        (None | Some("list"), None) => None,
+        (Some(what @ ("save" | "load" | "delete")), Some(name)) => Some(json!({ what: name })),
+        (Some("back" | "unload"), None) => Some(json!({"back": true})),
+        (Some("new"), None) => Some(json!({"new": true})),
+        _ => return None,
+    })
+}
+fn profile(words: &[&str]) -> Result<String, String> {
+    let wish = wish(words).ok_or("it is: spider profile [save <name> | load <name> | back | new | delete <name>]")?;
+    let reply = match &wish {
+        Some(wish) => send("POST", "/profile", &wish.to_string()),
+        None => send("GET", "/profile", ""),
+    };
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+    let reply = read(&reply.map_err(|e| read(&e)["error"].as_str().map_or(e.clone(), String::from))?);
+    Ok(reply["said"].as_str().map_or_else(|| profiles(&reply), String::from))
+}
+fn profiles(all: &Value) -> String {
+    let list = |of: &str| all[of].as_array().cloned().unwrap_or_default();
+    let line = |p: &Value| {
+        let mark = if p["name"] == all["loaded"] { "*" } else { " " };
+        let why = p["why"].as_str().map_or(String::new(), |w| format!("  ({w})"));
+        format!("{mark} {:<24} {}  petted {}, treated {}, moved {}, {} choices{why}", p["name"].as_str().unwrap_or("?"), p["saved"].as_str().unwrap_or("?"), p["petted"], p["treated"], p["moved"], p["choices"])
+    };
+    let mut lines: Vec<String> = list("saved").iter().map(line).collect();
+    if lines.is_empty() {
+        lines.push("None saved yet. \"spider profile save <name>\" keeps the spider as it is now.".into());
+    } else if all["loaded"].is_string() {
+        lines.push("* It started from this one and goes on learning. Save it again to keep that.".into());
+    }
+    let kept = list("kept");
+    if !kept.is_empty() {
+        lines.extend([String::new(), "Kept by itself, to load like any other:".into()]);
+        lines.extend(kept.iter().map(line));
+    }
+    if let Some(copy) = all["back_to"].as_str() {
+        lines.push(format!("\"spider profile back\" returns to {copy}."));
+    }
+    lines.join("\n")
+}
 
 fn popups(status: &Value) -> String {
     let mut lines: Vec<String> = vec![];
@@ -337,6 +388,7 @@ fn main() -> ExitCode {
         ["popups"] => send("GET", "/status", "").map(|s| popups(&serde_json::from_str(&s).unwrap_or_default())),
         ["status"] => send("GET", "/status", ""),
         ["design"] => design(),
+        ["profile" | "profiles", rest @ ..] => profile(rest),
         ["start"] => start(),
         ["install"] => shortcuts(true),
         ["uninstall"] => shortcuts(false),
@@ -395,6 +447,20 @@ mod tests {
         assert_eq!(tidy("one two three", 8), ("one two".into(), true));
         assert_eq!(tidy("abcdefghij", 4), ("abcd".into(), true));
         assert_eq!(tidy(" \r\n", 80), (String::new(), false));
+    }
+    #[test]
+    fn profiles_by_name() {
+        let w = |s: &str| wish(&s.split_whitespace().collect::<Vec<_>>());
+        assert_eq!((w(""), w("list")), (Some(None), Some(None)));
+        assert_eq!(w("save my own one"), Some(Some(json!({"save": "my own one"}))));
+        assert_eq!((w("back"), w("unload")), (Some(Some(json!({"back": true}))), Some(Some(json!({"back": true})))));
+        for bad in ["save", "load", "back bold", "new one", "eat it"] {
+            assert_eq!(w(bad), None, "{bad}");
+        }
+        let one = |name: &str| json!({"name": name, "saved": "2026-12-30 14:05", "petted": 81, "treated": 10, "moved": 23, "choices": 2528});
+        let shown = profiles(&json!({"loaded": "bold", "back_to": "auto-2", "saved": [one("bold"), one("shy")], "kept": [one("auto-2")]}));
+        assert!(shown.starts_with("* bold  ") && shown.contains("\n  shy ") && shown.contains("petted 81, treated 10, moved 23, 2528 choices") && shown.ends_with("returns to auto-2."), "{shown}");
+        assert!(profiles(&json!({"saved": [], "kept": []})).starts_with("None saved"));
     }
     #[test]
     fn plain_words_become_commands() {

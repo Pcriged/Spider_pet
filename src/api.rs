@@ -2,6 +2,7 @@
 //! Commands only animate the spider: there is deliberately no way to click or type through here.
 use crate::draw::{Painter, HALF};
 use crate::mind::{Act, Button, Health};
+use crate::profiles::Wish;
 use crate::style::{self, Style};
 use crate::vec2::{v, V};
 use crate::vitals::Topic;
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,8 @@ pub enum Order {
     Toggle { climb: Option<bool>, flies: Option<bool>, health: Option<bool>, kick_notifications: Option<bool>, follow_scroll: Option<bool>, pick_up: Option<bool>, think: Option<bool>, look: Option<bool> },
     /// Change what it looks like, for good.
     Dress { style: Style, size: Option<f32> },
+    /// Save it as it is, become another one or go back.
+    Profile { wish: Wish, reply: Sender<Result<Value, String>> },
     /// Lose everything it has learned.
     Forget,
     Quit,
@@ -170,6 +173,7 @@ pub fn help() -> Value {
         "send": "POST /do with one command or a list. Add ?wait=1 to get the reply once it has been acted out. Or drop the same JSON as inbox/<name>.json; the file disappears when done.",
         "status": "GET /status",
         "looks": "GET /design in a browser is a page to change its looks on. GET /style lists what there is to choose from, GET /preview.png?body=22aa44&hat=crown&px=300 shows it, and POST /dress {\"style\": {\"hat\": \"crown\"}, \"size\": 1} puts it on and keeps it; what is left out is as it was hatched.",
+        "profiles": "GET /profile lists the personalities that are saved: what the spider has learned, and its looks. POST /profile {\"save\": \"name\"} keeps it as it is, {\"load\": \"name\"} makes it that one, {\"back\": true} returns to what it was before that, {\"new\": true} starts over with nothing but instincts, {\"delete\": \"name\"} does away with a saved one.",
         "who": "Add \"who\": \"name\" to any command to use another spider; it arrives on first use, up to five of them.",
         "coordinates": "Screen pixels. If they come from a scaled screenshot, add \"of\": [width, height] of that screenshot.",
         "commands": [
@@ -367,6 +371,18 @@ impl Desk {
         }
         Ok((who, ticket))
     }
+    fn profile(&self, wish: Option<Wish>) -> (u32, Value) {
+        let Some(wish) = wish else { return (400, json!({"error": "one of save, load, delete (with a name), back or new (with true) is needed"})) };
+        let (reply, answer) = channel();
+        if self.orders.send(Errand { who: None, order: Order::Profile { wish, reply } }).is_err() {
+            return (503, json!({"error": "the spider has left"}));
+        }
+        match answer.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(said)) => (200, said),
+            Ok(Err(e)) => (400, json!({ "error": e })),
+            Err(_) => (503, json!({"error": "the spider did not answer"})),
+        }
+    }
 }
 
 /// What the designer page has to choose from, and what the spider has on now.
@@ -452,7 +468,8 @@ fn answer(stream: TcpStream, port: u16, desk: &Desk) -> std::io::Result<()> {
             ("GET", "/") => (200, help()),
             ("GET", "/style") => (200, wardrobe(&desk.board.report())),
             ("GET", "/status") => (200, desk.board.report()),
-            ("POST", "/do" | "/dress") if length > 60 * 1024 => (413, json!({"error": "too long"})),
+            ("GET", "/profile") => desk.profile(Some(Wish::List)),
+            ("POST", "/do" | "/dress" | "/profile") if length > 60 * 1024 => (413, json!({"error": "too long"})),
             ("POST", "/do") => {
                 let mut body = vec![0; length];
                 input.read_exact(&mut body)?;
@@ -461,6 +478,11 @@ fn answer(stream: TcpStream, port: u16, desk: &Desk) -> std::io::Result<()> {
                     Ok(t) if query.split('&').any(|q| q == "wait=1") => (200, json!({"ok": true, "acted_out": desk.board.wait_for(&t, WAIT_LIMIT)})),
                     Ok(_) => (200, json!({"ok": true})),
                 }
+            }
+            ("POST", "/profile") => {
+                let mut body = vec![0; length];
+                input.read_exact(&mut body)?;
+                desk.profile(serde_json::from_slice(&body).ok().and_then(|v| Wish::from(&v)))
             }
             ("POST", "/dress") => {
                 let mut body = vec![0; length];
@@ -595,6 +617,26 @@ mod tests {
         }
     }
     #[test]
+    fn profiles_are_asked_for_and_answered() {
+        let (orders, heard) = channel();
+        let desk = Desk { orders, board: Arc::new(Board::default()), screen: v(100.0, 100.0) };
+        let spider = std::thread::spawn(move || {
+            heard.into_iter().map(|e: Errand| {
+                let Order::Profile { wish, reply } = e.order else { panic!() };
+                reply.send(if wish == Wish::Back { Err("nowhere to go".into()) } else { Ok(json!({"said": "done"})) }).unwrap();
+                wish
+            }).collect::<Vec<_>>()
+        });
+        assert_eq!(desk.profile(Some(Wish::Load("bold".into()))), (200, json!({"said": "done"})));
+        assert_eq!(desk.profile(Some(Wish::Back)), (400, json!({"error": "nowhere to go"})));
+        assert_eq!(desk.profile(None).0, 400);
+        drop(desk);
+        assert_eq!(spider.join().unwrap(), [Wish::Load("bold".into()), Wish::Back]);
+        // And over the wire: nonsense never gets as far as the spider.
+        let (code, _, heard) = ask("POST /profile", &[OWN], r#"{"load": 5}"#);
+        assert!(code == 400 && heard.is_empty());
+    }
+    #[test]
     fn other_web_pages_are_turned_away() {
         let dress = r#"{"style": {"hat": "bow"}}"#;
         for (request, headers, body) in [
@@ -605,6 +647,8 @@ mod tests {
             ("POST /dress", vec!["Host: example.com", PAGE], dress),
             ("POST /do", vec![OWN, "Origin: https://example.com"], r#"{"do": "hop"}"#),
             // Not even its own page can do more than it is for.
+            ("POST /profile", vec![OWN, PAGE], r#"{"load": "bold"}"#),
+            ("GET /profile", vec![OWN, "Sec-Fetch-Site: cross-site"], ""),
             ("POST /do", vec![OWN, PAGE], r#"{"do": "quit"}"#),
             ("GET /design", vec![OWN, "Sec-Fetch-Site: cross-site"], ""),
             ("GET /preview.png", vec![OWN, "Sec-Fetch-Site: same-site"], ""),

@@ -448,6 +448,20 @@ impl Mind {
             self.emit(Fx::Heart { at }, 1.1);
         }
     }
+    /// Goes on with this brain. What the one before made of things is settled, and stays with that.
+    pub fn change_mind(&mut self, brain: Brain) {
+        self.close_the_day();
+        let w = &mut self.wits;
+        w.brain = Some(Box::new(brain));
+        w.thought = None;
+        w.musing = Musing::Rest(2.0);
+        w.wanted.clear();
+        (w.asked, w.head, w.stroke) = (false, 0, Stroke::default());
+    }
+    /// The brain as it is now, for keeping. This one carries on undisturbed.
+    pub fn brain_to_keep(&mut self) -> Option<Brain> {
+        self.wits.brain.as_ref().map(|b| b.settled(&mut self.rng))
+    }
     pub fn close_the_day(&mut self) {
         self.web_ended(false);
         if let Some(brain) = &mut self.wits.brain {

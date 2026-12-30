@@ -8,3 +8,4 @@ reminders.json
 runs.json
 spider.json
 *.exe
+profiles/

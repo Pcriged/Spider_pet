@@ -9,12 +9,14 @@ use spider_core::api::{self, AgentState, Board, Desk, Errand, Order, Target, Whe
 use spider_core::config::{self, Config};
 use spider_core::draw::Painter;
 use spider_core::mind::{Act, Button, Health, Mind, Mood, Rect, Senses};
+use spider_core::profiles::{Shelf, Soul, Wish};
 use spider_core::reminders;
 use spider_core::popups::Popups;
 use spider_core::scenery::{mark_covered, Window};
+use spider_core::style::Style;
 use spider_core::vec2::{v, V};
 use spider_core::watcher::{Pointer, Presence, Report, Watcher};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -53,11 +55,16 @@ const MENU_STARTUP: usize = 20;
 const MENU_SHOW: usize = 21;
 const MENU_QUIT: usize = 22;
 const MENU_DESIGN: usize = 23;
+const MENU_BACK: usize = 24;
+/// The first of the saved personalities.
+const MENU_LOAD: usize = 100;
 const MAX_GUESTS: usize = handle::PATCHES - 1;
 
 static TICKED: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     static MENU_CHOICE: Cell<usize> = const { Cell::new(0) };
+    /// The personalities the menu had to offer when it was opened.
+    static OFFERED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
 }
 static POINTER_REPORTS: OnceLock<Sender<(Report, u32)>> = OnceLock::new();
 
@@ -74,6 +81,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, tick(machine::starts_with_windows()), MENU_STARTUP, w!("Start with Windows"));
             AppendMenuW(menu, MF_STRING, MENU_DESIGN, w!("Change its looks..."));
+            AppendMenuW(menu, MF_POPUP, personalities() as usize, w!("Personality"));
             AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Show / hide"));
             AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
             // The menu opens right where the spider likes to sit.
@@ -90,6 +98,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// The part of the menu with the saved ones to choose from.
+unsafe fn personalities() -> HMENU {
+    let menu = CreatePopupMenu();
+    let shelf = Shelf::open(&config::home_dir());
+    let names = shelf.names().0;
+    for (i, name) in names.iter().enumerate() {
+        let label: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        AppendMenuW(menu, MF_STRING | if shelf.loaded() == Some(name) { MF_CHECKED } else { 0 }, MENU_LOAD + i, label.as_ptr());
+    }
+    if names.is_empty() {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("To save this one: spider profile save <name>"));
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING | if shelf.can_go_back() { 0 } else { MF_GRAYED }, MENU_BACK, w!("Back to what it was before"));
+    OFFERED.set(names);
+    menu
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -659,6 +685,7 @@ fn colour_for(name: &str, taken: &[[u8; 3]]) -> [u8; 3] {
 struct Terrarium {
     home: PathBuf,
     popups: Popups,
+    shelf: Shelf,
     cfg: Config,
     font: Option<Vec<u8>>,
     /// The resident first, then guests.
@@ -707,9 +734,75 @@ impl Terrarium {
         }
     }
 
+    /// Changes what it looks like, for good.
+    fn dress(&mut self, style: Style, size: Option<f32>) {
+        self.cfg.style = style;
+        self.all[0].painter.style = style;
+        // A walk in the middle of a step is not interrupted when only the colours change.
+        if let Some(size) = size.filter(|s| *s != self.cfg.size) {
+            self.resize(size);
+        }
+        let mut saved = config::load(&self.home);
+        (saved.style, saved.size) = (style, size.unwrap_or(saved.size));
+        config::save(&self.home, &saved);
+        unsafe {
+            let old = std::mem::replace(&mut self.tray.hIcon, small_icon(&self.all[0].painter));
+            let mut note = self.tray;
+            note.uFlags = NIF_ICON;
+            Shell_NotifyIconW(NIM_MODIFY, &note);
+            DestroyIcon(old);
+        }
+    }
+
+    /// Who it is at the moment. With its thinking switched off, its brain is on disk.
+    fn soul(&mut self) -> Soul {
+        let brain = self.all[0].mind.brain_to_keep().unwrap_or_else(|| Brain::load(&brain_file()));
+        Soul { brain: brain.bytes(), tally: brain.tally, style: self.cfg.style, size: self.cfg.size }
+    }
+    fn change_brain(&mut self, mut brain: Brain) {
+        // Written down at once. What it was is safe with the profiles by now.
+        let _ = brain.save(&brain_file());
+        let mind = &mut self.all[0].mind;
+        if mind.wits.brain.is_some() {
+            mind.change_mind(brain);
+        }
+    }
+    /// Saves it, or makes it another one. Fails before anything has changed, or not at all.
+    fn profile(&mut self, wish: Wish) -> Result<serde_json::Value, String> {
+        let at = machine::local_time();
+        let present = if matches!(wish, Wish::List | Wish::Delete(_)) { None } else { Some(self.soul()) };
+        let (soul, said, cheer) = match (wish, &present) {
+            (Wish::Save(name), Some(now)) => (None, self.shelf.save(&name, now, &at)?, None),
+            (Wish::Load(name), Some(now)) => {
+                let (soul, said) = self.shelf.load(&name, now, &at)?;
+                (Some(soul), said, Some(self.shelf.loaded().map_or("Somebody else now".into(), |n| format!("I am {n} now"))))
+            }
+            (Wish::Back, Some(now)) => {
+                let (soul, said) = self.shelf.back(now, &at)?;
+                (Some(soul), said, Some("Back to who I was".into()))
+            }
+            (Wish::New, Some(now)) => {
+                let said = self.shelf.start_over(now, &at)?;
+                self.change_brain(Brain::hatch());
+                (None, said, Some("Who are you?".into()))
+            }
+            (Wish::Delete(name), _) => (None, self.shelf.delete(&name)?, None),
+            _ => return Ok(self.shelf.list()),
+        };
+        if let Some(soul) = soul {
+            // It was read once already, so it is sound.
+            self.change_brain(Brain::from_bytes(&soul.brain).ok_or("its brain is damaged")?);
+            self.dress(soul.style, Some(soul.size));
+        }
+        if let Some(text) = cheer {
+            self.all[0].mind.push(Act::Say { text, secs: 4.0 });
+        }
+        Ok(serde_json::json!({ "said": said }))
+    }
+
     /// False when it is time to go.
     fn follow(&mut self, Errand { who, order }: Errand) -> bool {
-        let bring = !matches!(order, Order::Leave | Order::Stop | Order::PointDone | Order::DropWeb | Order::Set { .. } | Order::Toggle { .. } | Order::Dress { .. } | Order::Act(Act::Done(_)));
+        let bring = !matches!(order, Order::Leave | Order::Stop | Order::PointDone | Order::DropWeb | Order::Set { .. } | Order::Toggle { .. } | Order::Dress { .. } | Order::Profile { .. } | Order::Act(Act::Done(_)));
         let Some(i) = self.find(&who, bring) else { return true };
         let c = &mut self.all[i];
         if !matches!(order, Order::Act(Act::Done(_))) {
@@ -812,26 +905,11 @@ impl Terrarium {
                 }
                 self.apply_settings();
             }
-            Order::Dress { style, size } => {
-                self.cfg.style = style;
-                self.all[0].painter.style = style;
-                // A walk in the middle of a step is not interrupted when only the colours change.
-                if let Some(size) = size.filter(|s| *s != self.cfg.size) {
-                    self.resize(size);
-                }
-                let mut saved = config::load(&self.home);
-                (saved.style, saved.size) = (style, size.unwrap_or(saved.size));
-                config::save(&self.home, &saved);
-                unsafe {
-                    let old = std::mem::replace(&mut self.tray.hIcon, small_icon(&self.all[0].painter));
-                    let mut note = self.tray;
-                    note.uFlags = NIF_ICON;
-                    Shell_NotifyIconW(NIM_MODIFY, &note);
-                    DestroyIcon(old);
-                }
-            }
+            Order::Dress { style, size } => self.dress(style, size),
+            Order::Profile { wish, reply } => drop(reply.send(self.profile(wish))),
             Order::Forget => {
                 self.popups.forget(&self.home);
+                self.shelf.forget_name();
                 let main = &mut self.all[0];
                 if main.mind.wits.brain.is_some() {
                     let _ = std::fs::remove_file(brain_file());
@@ -870,7 +948,7 @@ pub fn run() {
     let mut resident = Creature::new(None, 0, cfg.style.accent, &font, &cfg);
     resident.painter.style = cfg.style;
     let tray = tray_icon(resident.skin.hwnd, &resident.painter);
-    let mut t = Terrarium { popups: Popups::load(&home), home: home.clone(), cfg, font, all: vec![resident], visible: true, pretending: None, tray };
+    let mut t = Terrarium { popups: Popups::load(&home), shelf: Shelf::open(&home), home: home.clone(), cfg, font, all: vec![resident], visible: true, pretending: None, tray };
     t.apply_settings();
     let mut fly_window = Overlay::new(w!("DesktopSpider"));
     let mut fly_canvas = Pixmap::new(1, 1).unwrap();
@@ -935,6 +1013,12 @@ pub fn run() {
             MENU_DESIGN if http_error.is_some() => t.all[0].mind.push(Act::Say { text: "Another program has my port, so I cannot show the page".into(), secs: 5.0 }),
             MENU_DESIGN => machine::open_page(&format!("http://127.0.0.1:{}/design", t.cfg.port)),
             MENU_STARTUP => machine::start_with_windows(!machine::starts_with_windows()),
+            choice if choice == MENU_BACK || choice >= MENU_LOAD => {
+                let name = OFFERED.with_borrow(|o| o.get(choice.wrapping_sub(MENU_LOAD)).cloned());
+                if let Err(e) = t.profile(name.map_or(Wish::Back, Wish::Load)) {
+                    t.all[0].mind.push(Act::Say { text: e, secs: 6.0 });
+                }
+            }
             MENU_SHOW => {
                 t.visible = !t.visible;
                 if !t.visible {
@@ -1247,7 +1331,7 @@ pub fn run() {
         let mut report = t.all[0].report();
         let more = serde_json::json!({
             "guests": t.all[1..].iter().map(|c| (c.name.clone().unwrap_or_default(), c.report())).collect::<HashMap<_, _>>(),
-            "screen": [screen.x, screen.y], "display_scale": display_scale(), "size": t.cfg.size, "style": t.cfg.style, "visible": t.visible,
+            "screen": [screen.x, screen.y], "display_scale": display_scale(), "size": t.cfg.size, "style": t.cfg.style, "profile": t.shelf.loaded(), "visible": t.visible,
             "auto": t.cfg.auto, "stalking": t.all[0].mind.hunt.on, "climb": t.cfg.climb, "flies": t.cfg.flies, "health": t.cfg.health,
             "follow_scroll": t.cfg.follow_scroll, "touch_surfaces": surfaces, "last_scroll": last_scroll.map(|(by, down, when)| serde_json::json!({"by": by, "down": down > 0.0, "secs_ago": when.elapsed().as_secs()})),
             "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,

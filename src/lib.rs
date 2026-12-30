@@ -16,6 +16,7 @@ pub mod lettering;
 pub mod mind;
 pub mod nursery;
 pub mod popups;
+pub mod profiles;
 pub mod reminders;
 pub mod scenery;
 pub mod style;
