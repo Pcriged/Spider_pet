@@ -1,0 +1,138 @@
+# Desktop spider
+
+A jumping spider that lives on the Windows desktop. It acts out what an AI agent does there, shows how long jobs and agents are getting on, brings reminders, and otherwise gets up to things of its own.
+
+It never clicks or types. The one thing it really moves is a notification pop-up, if you let it kick them.
+
+To build it, install [Rust](https://rustup.rs) and run `cargo build --release`. Copy `spider.exe` and `spiderctl.exe` from `target/release` to a folder of their own, where the spider will keep its settings and what it learns.
+
+Run `spider.exe`. Right-click its tray icon for the switches, starting with Windows, hiding and quitting. Tray choices are saved to `spider.json`; changes made over the API last until it quits.
+
+## Commands
+
+Run `spiderctl install` once. After that, in any terminal:
+
+    charlotte "SOME PIG"                 weave words into a web
+    spider write "back at 5" --for 2h    the same, taken down after a while
+    charlotte "SOME PIG" --fast          or --slow, or --speed 5 (1 is normal)
+    git branch --show-current | spider write    with no text, write and say take what is piped in
+    spider clean                         roll the web into a ball and toss it
+    spider say "hello"
+    spider remind 20m "tea"              or: spider remind 09:00 "stand up"
+    spider run cargo build --release     run anything and show it as a progress web
+    spider progress "Backup" 40%         or: done, failed
+    spider point "Save As" "Needs you"   call for attention at a window
+    spider scroll down 5                 act out scrolling the window in front
+    spider treat                         let out a fly for what it just did, worth twice a petting
+    spider check battery                 come and tell how the PC is doing; or cpu, gpu, memory, disk
+    spider think off                     stop deciding for itself; forget: lose all it has learned
+    spider drop | web | fly | wave | climb | hang | stalk off | start | quit
+    spider --as helper wave              another spider
+    spider help                          the rest
+
+`install` puts two small files, `spider.cmd` and `charlotte.cmd`, in `%LOCALAPPDATA%\Microsoft\WindowsApps`, which Windows already searches. `spiderctl uninstall` removes them. Without them, use `spiderctl` from this folder.
+
+Woven words use A-Z, 0-9 and common punctuation, up to 80 characters. They are safe from the mouse until finished, and then stay until you swipe through them, `clean` them up or `drop` them. The web hangs from the screen edges alone, so cutting those long threads brings it down. A letter keeps its shape until you cut that letter.
+
+## Driving it from programs
+
+    http://127.0.0.1:7748/                           HTTP: every command, with examples; POST them to /do
+    inbox/anything.json                              files, for agents that can only reach this folder
+
+Commands are JSON, one or a list. `?wait=1` on `/do` replies once it has been acted out. An inbox file disappears once acted out, and mistakes come back as `anything.error.txt`. Write it elsewhere first, then rename it in. `status.json` is refreshed every 20 seconds and after each file.
+
+Add `"of": [width, height]` when coordinates come from a scaled screenshot. The API listens on this PC only and refuses web pages.
+
+**Another spider:** add `"who": "name"` to any command. It drops in on first use, in its own colour, with a name tag, and leaves after 90 seconds with nothing to do. Up to five.
+
+## Work
+
+**Remote control.** Windows marks input that came from software, so the spider follows an agent's mouse and ignores yours. It does not hook the keyboard. It looks best sent ahead: `goto` with `?wait=1`, then the real click.
+
+**Scrolling.** `scroll` sends it to the top edge of the window at `at` (or the one in front), where it hauls the page hand over hand: `down` for a positive number of notches, up for a negative one. It only acts; the page itself moves when something really scrolls it.
+
+With `follow_scroll` on ("Help me scroll" in the tray), it does the same whenever you scroll: it jumps to the window under the pointer and hauls until you stop. It notices the mouse wheel, two fingers on a touchpad and one finger on a touch screen, not scroll bars or keys. For touch it reads where your fingers are, only to tell scrolling from pinches, taps and three-finger gestures; nothing is kept. Jobs, reminders, words being woven and fullscreen apps come first.
+
+**Jobs.** `progress` weaves a web that fills as `value` goes from 0 to 1. Leave `value` out if nobody knows. `done` celebrates, `failed` drops dead.
+
+    spider run cargo build --release
+
+runs anything as usual and shows it. The first time it can only show that something is happening; after that it estimates from how long the last successful run took.
+
+**Agents.** `spiderctl agent working|done|needs` is for hooks. Each project folder gets its own spider: it paces while the agent works, hops when it is done, and calls you over when it needs you. To connect Claude Code, merge `claude-code-hooks.json` into `~/.claude/settings.json`, with the path to your own `spiderctl.exe`.
+
+**Calling you over.** `point` at a `window` (part of its title), a `box` or a spot (`at`). It waits there with the message. If you have been away for `point_web_after_secs`, it weaves a web across the screen with every strand leading there. It ends when you click inside, when the window closes, or on `point_done`. Send it before starting anything that blocks on the answer.
+
+**Reminders.** `remind` with `in_mins` or `when` ("2026-12-25 09:00"), or edit `reminders.json`. It waits for you if you are away or in a fullscreen app.
+
+**The PC.** It sweats when the CPU or graphics card has been over 85% busy for 12 seconds, tires at 20% battery, and hauls a sack when the disk is nearly full. This goes by load, not temperature. `feel` shows each one for 30 seconds.
+
+It also comes over by itself now and then to tell you one thing: processor, graphics card, memory, battery or disk space. Whether, when and which is its own choice, so pet it or `spider treat` for the ones you want and put it elsewhere for the ones you don't. It waits at least five minutes between two of them and half an hour before it repeats one that has hardly changed, and keeps quiet while the microphone or camera is in use. `spider check`, or `spider check battery`, asks for one. The warnings at 20% battery and for a nearly full disk are not its choice and always come. Turning off "health" stops all of it.
+
+**Its looks.** `spider design`, or "Change its looks..." in the tray menu, opens a page in your browser with a preview. It covers colours, markings, a hat, its build and its size, with a few looks to start from. "Put it on" dresses the spider at once and keeps it in `spider.json` under `style`; until then nothing changes. The spider serves the page itself, to this PC only, and other web pages cannot use it. Helpers keep their own plain looks. Programs can do the same: see `looks` in `GET /`.
+
+**Notifications.** With `kick_notifications` on, it boots each pop-up off the screen after about four seconds. They stay in the notification centre. One you reach for with the mouse is left alone, one you get to within about a second of the kick comes back, and so does one that is still waiting for an answer.
+
+It learns whose to leave alone. Reach for an app's pop-up once and it stops kicking that app's; ignore about four in a row (six or seven for one you always go for) and it starts again. Going for the close button counts as not wanting it. Pop-ups that came while you were away or in a fullscreen app, or with the pointer already there, teach it nothing. `spider popups` lists what it has learned, which is kept in `popups.json`: the name of each app and some counts, never what a notification says. This needs `look`; without it, every pop-up is kicked. `spider forget` clears this too.
+
+## Its own mind
+
+When nobody needs it, a small neural network decides what it does next. Every few seconds, and at once when you start typing or clicking near it, switch programs or rush at it with the mouse, it weighs some 40 ideas: staying, waving, hopping, stalking, climbing, dangling from a title bar, rolling up its own web, telling you how the PC is doing, or going to one of about 14 places at a sneak, a stroll or a dash.
+
+It learns from you:
+
+| You | It takes that as |
+| --- | --- |
+| Stroke it: rub the pointer back and forth over it | +1, at most every 20 seconds |
+| `spider treat`: a fly to hunt | +2, for what it did before you turned to the terminal |
+| Pick it up and put it elsewhere | -0.35, it was in the way |
+| Hide it, quit it or switch off its thinking in the tray | -1.5 |
+| Break a web soon after it was finished | up to -0.15, less the longer it was up, nothing at 2 minutes; only for having spun it |
+| Leave a web up | from nothing at 2 minutes to +0.1 at 5, and no more after that; only for having spun it |
+
+What it was doing at the time gets most of the credit or blame, and what it did before that less, halving every 9 seconds. You can also train it: ask for a trick with `spider wave`, `hop`, `climb`, `hang`, `check`, `clean` or `web`, and how you take it counts as if it had thought of that itself. If you do nothing, asking means nothing. Whatever it starts while your hand is already on its way does not count. Clicking it, a plain `spider fly`, quitting it over the API and shutting down the PC mean nothing.
+
+**What it knows.** How busy you are with keys, mouse, clicks and scrolling, and how long since; what is where: the text cursor, the text box in use, the pointer, your last click, windows and screen edges; its web, whether that is torn or lies across your work, and how long since you came back or tore one; the time of day; whether the microphone or camera is in use; which program is in front, as a number that does not give its name; and for the spots it likes best, what is there: text box, text, button, list, picture, title bar, empty space or desktop. It never asks for names, titles, contents or keys, and nothing leaves this PC.
+
+**What it remembers of the last hours.** Its last four choices, how long ago they were and how you took them; how often it did what it is considering in the last ten minutes or so, and how that went then and today; how often it was petted and moved over both spans, and how many things it did since you last responded; and where it was petted or moved from, near where it is and near where it would go. So it can tire of a trick that gets it nothing, or stay off a spot you cleared. This fades by itself and is kept across restarts in `brain.bin`; `lately` in `status.json` shows the four.
+
+**What that costs.** Thinking takes around 20 microseconds a second. Looking happens on a thread of its own, 10 to 80 ms per decision. Browsers keep some extra bookkeeping from the first look on: up to a millisecond a frame on a busy page, and 30% more work on one that rewrites thousands of elements at once. "Look where it steps" in the tray turns looking off; it then goes by windows and, where a program shows it, the text cursor.
+
+**Growing up.** It hatches with instincts raised on simulated people, so it already clears off when you type at its feet. Its own experience counts for as much after some four hours of company. It does not think or learn while you are away, in a fullscreen app, or while it works. `brain.bin` holds what it learned; `spider forget` starts over, and `status.json` shows its last idea under `brain`. New things for it to notice go at the end of `describe` in `wits.rs`; they have no effect until it learns something about them, and simulated people can only teach it what they know of, so not about a second screen. For instincts about them, raise it again; a brain from before then goes over its memories once more when it is loaded. If you change what an existing one means, raise `LAYOUT` in `brain.rs`, which makes it start over. To raise it, run `cargo run --release --example raise`, then build again. `raise tell` instead leaves the instincts as they are and only teaches what to make of telling about the PC, so a brain from before keeps all it had and simply gets that too; do the same for whatever is added next. After raising all of it, set `SAME_SINCE` in `brain.rs` to the new number of inputs. `raise check` reports how the instincts and learning do on people it never met.
+
+**When to spin.** Webs are only for when nobody has touched the PC for `web_after_mins`. Then it weighs four places for one on each screen against leaving it, and if it would rather not, it thinks again a minute later. It goes by how long you have been gone, the time of day, the program in front, where on which screen the web would be, what it would hang from and lie across, and how its last few fared. It learns about each screen separately. `spider web` gets you one on the screen it is on; words, progress webs and calls for attention stay on the main screen. The clock starts when the web is finished, and one you break before that counts as broken at once; moving or closing a window it hangs from breaks it too. If the spider takes it down itself, or you do with `drop` or `clean`, there is no penalty. `webs` under `brain` in `status.json` keeps count: how many ended, how many within 2 minutes or after 5, and the average, longest and last; `web_up_secs` is the age of the one that is up. Words, progress webs and calls for attention are not counted.
+
+**Tidying.** It hatches with no strong views on tidiness. Pet it or `spider treat` after it rolls a web up, and it will do that more; move it for that, and it will leave them. Expect it to take ten webs or so. Apart from what it says about spinning, tearing a web means nothing by itself, but it notices, so it can learn what tends to follow. It never rolls up words, progress webs or a web that is calling you, and whatever it leaves still falls once you have been busy for 90 seconds.
+
+## Play
+
+- **Picking it up:** hold the left button (or a finger) on its body, carry it, let go. It lives there from then on, also after a restart, and stays put for three minutes before anything tempts it away (15 seconds if it thinks for itself). Work still comes first. On a window, its home moves with the window. Only its body catches the left button; other buttons, the wheel and software's clicks go through it. "Let me pick it up" in the tray turns this off. To give it back its corner, quit it and remove `home` from `spider.json`.
+- **Webs:** after `web_after_mins` without input it may spin one in a gap between windows and screen edges. Drag the mouse through it, or move a window it hangs from: it stretches, then rips. Close the window and that side comes loose.
+- **Windows:** it holds on to whatever window it stands on while that moves, and falls when it closes or is minimised, onto the next window below if there is one. Maximised windows count as background.
+- **Stalking:** creeps after the mouse, freezes when it moves, pounces when it rests.
+- **Climbing:** walks along the window in front, hangs below it, and falls when the window closes.
+- **Title bars:** stands on them or dangles from them on a thread, on maximised windows too. It keeps off the minimise, maximise and close buttons, leaves at once if some turn up under it, and lets clicks through while it is over them.
+- **Flies:** one comes in now and then. It gets hunted, or stuck in the web. `fly` lets one in now.
+
+## Code
+
+| File | Job |
+| --- | --- |
+| `mind.rs` | What it is doing: act queue, travel, idling, calling for attention |
+| `wits.rs`, `brain.rs` | What it notices and could do, as numbers; the neural network and its memory |
+| `scout.rs` | What is at a spot, and where typing goes (Windows only) |
+| `nursery.rs`, `examples/raise.rs` | Simulated people, and raising the instincts in `instincts.bin` on them |
+| `antics.rs`, `duties.rs` | Tricks, and useful work |
+| `carry.rs`, `handle.rs` | Being picked up and put down; the invisible patch a person takes hold of (Windows only) |
+| `hunt.rs`, `fly.rs`, `web.rs` | Stalking, flies, webs and their thread physics |
+| `scenery.rs` | The windows on screen as footing, landing places and anchors |
+| `touch.rs`, `digitizer.rs` | What fingers are doing; reading touchpads and touch screens (Windows only) |
+| `lettering.rs` | Letters as strokes a spider can walk |
+| `ball.rs` | A rolled-up web in flight |
+| `body.rs`, `draw.rs` | Legs and poses, painting |
+| `watcher.rs` | Software's input to acts; whether a person is there |
+| `api.rs`, `reminders.rs`, `config.rs` | HTTP and inbox, messages, settings |
+| `windows_app.rs`, `machine.rs`, `overlay.rs` | Windows only: main loop, the PC's state, transparent windows |
+| `bin/spiderctl.rs` | Command line |
+
+`cargo build --release` builds both programs. `cargo test` and `cargo run --example film_strip` (preview PNGs in /tmp) also work off Windows.

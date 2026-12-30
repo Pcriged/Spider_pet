@@ -1,0 +1,10 @@
+target/
+inbox/
+status.json
+brain.bin
+brain.new
+popups.json
+reminders.json
+runs.json
+spider.json
+*.exe

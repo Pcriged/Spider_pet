@@ -1,0 +1,27 @@
+#![recursion_limit = "512"]
+
+pub mod antics;
+pub mod api;
+pub mod ball;
+pub mod body;
+pub mod brain;
+pub mod carry;
+pub mod config;
+pub mod diary;
+pub mod draw;
+pub mod duties;
+pub mod fly;
+pub mod hunt;
+pub mod lettering;
+pub mod mind;
+pub mod nursery;
+pub mod popups;
+pub mod reminders;
+pub mod scenery;
+pub mod style;
+pub mod touch;
+pub mod vec2;
+pub mod vitals;
+pub mod watcher;
+pub mod web;
+pub mod wits;
