@@ -35,6 +35,8 @@ pub enum Order {
     Stalk(bool),
     Point { target: Target, text: String },
     PointDone,
+    /// Find what is called that, run over and tap on it. The answer is where that was.
+    Tap { name: String, window: Option<String>, reply: Option<Sender<Result<Value, String>>> },
     /// Bring in the spider with this name, or change its colour.
     Hatch { accent: Option<String> },
     Leave,
@@ -163,6 +165,7 @@ struct Command {
     web_after_mins: Option<f32>,
     on: Option<bool>,
     window: Option<String>,
+    name: Option<String>,
     about: Option<String>,
     #[serde(rename = "box")]
     area: Option<[f32; 4]>,
@@ -171,6 +174,7 @@ struct Command {
 pub fn help() -> Value {
     json!({
         "spider": "A desktop spider that acts out what an AI agent does on this PC. It never clicks or types.",
+        "tap": "Shows the person where something is: a button, link, tab or text with that name, or with that in its name. It only points. The reply says which of how many it was and where; the same command again goes to the next. Name the window if you can, or it takes the frontmost one that has it.",
         "send": "POST /do with one command or a list. Add ?wait=1 to get the reply once it has been acted out. Or drop the same JSON as inbox/<name>.json; the file disappears when done.",
         "status": "GET /status",
         "looks": "GET /design in a browser is a page to change its looks on. GET /style lists what there is to choose from, GET /preview.png?body=22aa44&hat=crown&px=300 shows it, and POST /dress {\"style\": {\"hat\": \"crown\"}, \"size\": 1} puts it on and keeps it; what is left out is as it was hatched.",
@@ -193,6 +197,7 @@ pub fn help() -> Value {
             {"do": "point", "box": [700, 400, 450, 250], "text": "or a box: x, y, width, height"},
             {"do": "point", "at": [800, 450], "text": "or whatever window is here"},
             {"do": "point_done"},
+            {"do": "tap", "name": "Save", "window": "optional window title"},
             {"do": "progress", "label": "Build", "value": 0.4},
             {"do": "progress", "label": "Build", "done": true},
             {"do": "progress", "label": "Build", "failed": true},
@@ -310,6 +315,13 @@ fn understand(c: Command, screen: V) -> Result<Order, String> {
                 None => None,
             },
         }),
+        "tap" => {
+            let name = clip(&c.name, 80).trim().to_string();
+            if name.is_empty() {
+                return Err("\"tap\" needs \"name\": what the button, link or text says".into());
+            }
+            return Ok(Order::Tap { name, window: c.window.clone().filter(|w| !w.trim().is_empty()), reply: None });
+        }
         "fly" => return Ok(Order::Fly),
         "treat" => return Ok(Order::Treat),
         "feel" => return Ok(Order::Feel(Health { hot: c.hot.unwrap_or(false), tired: c.tired.unwrap_or(false), loaded: c.loaded.unwrap_or(false) })),
@@ -361,16 +373,31 @@ pub struct Desk {
     pub board: Arc<Board>,
     pub screen: V,
 }
+/// Orders that are on their way: what to wait for, and what came of looking for things to tap on.
+struct Submitted {
+    ticket: (Option<String>, u64),
+    taps: Vec<Result<Value, String>>,
+}
 impl Desk {
-    fn submit(&self, body: &str) -> Result<(Option<String>, u64), String> {
-        let orders = parse(body, self.screen)?;
+    fn submit(&self, body: &str) -> Result<Submitted, String> {
+        let mut orders = parse(body, self.screen)?;
+        let mut answers = vec![];
+        for e in &mut orders {
+            if let Order::Tap { reply, .. } = &mut e.order {
+                let (tx, answer) = channel();
+                *reply = Some(tx);
+                answers.push(answer);
+            }
+        }
         let who = orders.last().and_then(|e| e.who.clone());
         let ticket = self.board.next_ticket();
         let receipt = Errand { who: who.clone(), order: Order::Act(Act::Done(ticket)) };
         for o in orders.into_iter().chain([receipt]) {
             self.orders.send(o).map_err(|_| "the spider has left".to_string())?;
         }
-        Ok((who, ticket))
+        let until = Instant::now() + WAIT_LIMIT;
+        let taps = answers.into_iter().map(|a| a.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap_or(Err("the spider did not answer".into()))).collect();
+        Ok(Submitted { ticket: (who, ticket), taps })
     }
     fn profile(&self, wish: Option<Wish>) -> (u32, Value) {
         let Some(wish) = wish else { return (400, json!({"error": "one of save, load, delete (with a name), back or new (with true) is needed"})) };
@@ -476,8 +503,20 @@ fn answer(stream: TcpStream, port: u16, desk: &Desk) -> std::io::Result<()> {
                 input.read_exact(&mut body)?;
                 match desk.submit(&String::from_utf8_lossy(&body)) {
                     Err(e) => (400, json!({ "error": e })),
-                    Ok(t) if query.split('&').any(|q| q == "wait=1") => (200, json!({"ok": true, "acted_out": desk.board.wait_for(&t, WAIT_LIMIT)})),
-                    Ok(_) => (200, json!({"ok": true})),
+                    Ok(Submitted { ticket, taps }) => {
+                        let mut reply = json!({"ok": true});
+                        if query.split('&').any(|q| q == "wait=1") {
+                            reply["acted_out"] = json!(desk.board.wait_for(&ticket, WAIT_LIMIT));
+                        }
+                        match taps.into_iter().collect::<Result<Vec<_>, _>>() {
+                            Ok(taps) if taps.is_empty() => (200, reply),
+                            Ok(taps) => {
+                                reply["tapped"] = json!(taps);
+                                (200, reply)
+                            }
+                            Err(e) => (404, json!({ "error": e })),
+                        }
+                    }
                 }
             }
             ("POST", "/profile") => {
@@ -558,7 +597,12 @@ fn read_letter(letter: &Path, desk: &Desk) {
         std::thread::sleep(Duration::from_millis(80));
     }
     match outcome {
-        Ok(ticket) => drop(desk.board.wait_for(&ticket, WAIT_LIMIT)),
+        Ok(Submitted { ticket, taps }) => {
+            if let Some(Err(e)) = taps.into_iter().find(Result::is_err) {
+                let _ = std::fs::write(letter.with_extension("error.txt"), e);
+            }
+            desk.board.wait_for(&ticket, WAIT_LIMIT);
+        }
         Err(e) => drop(std::fs::write(letter.with_extension("error.txt"), e)),
     }
     let _ = std::fs::remove_file(letter);
@@ -568,6 +612,42 @@ fn read_letter(letter: &Path, desk: &Desk) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tap_needs_a_name() {
+        let tap = |body: &str| match parse(body, v(1920.0, 1080.0)).map(|mut o| o.remove(0).order) {
+            Ok(Order::Tap { name, window, reply: None }) => Ok((name, window)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(tap(r#"{"do": "tap", "name": " Save as ", "window": "Word"}"#), Ok(("Save as".into(), Some("Word".into()))));
+        assert_eq!(tap(r#"{"do": "tap", "name": "Save", "window": " "}"#), Ok(("Save".into(), None)));
+        assert!(tap(r#"{"do": "tap", "name": "  "}"#).unwrap_err().contains("name"));
+        assert!(tap(r#"{"do": "tap"}"#).is_err());
+    }
+    #[test]
+    fn whoever_asks_for_a_tap_hears_what_came_of_it() {
+        let (orders, desk_side) = channel::<Errand>();
+        let desk = Desk { orders, board: Arc::new(Board::default()), screen: v(1920.0, 1080.0) };
+        let spider = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for Errand { order, .. } in desk_side {
+                match order {
+                    Order::Tap { name, reply, .. } => {
+                        let found = name != "Nope";
+                        let _ = reply.unwrap().send(if found { Ok(json!({ "nth": 1 })) } else { Err("no".into()) });
+                        seen.push(name);
+                    }
+                    Order::Act(Act::Done(_)) => seen.push("done".into()),
+                    other => panic!("{other:?}"),
+                }
+            }
+            seen
+        });
+        let done = desk.submit(r#"[{"do": "tap", "name": "Save"}, {"do": "tap", "name": "Nope"}]"#).unwrap();
+        assert_eq!(done.taps, [Ok(json!({ "nth": 1 })), Err("no".into())]);
+        drop(desk);
+        assert_eq!(spider.join().unwrap(), ["Save", "Nope", "done"]);
+    }
     #[test]
     fn scales_screenshot_coordinates() {
         let o = parse(r#"{"do":"goto","at":[640,400],"of":[1280,800]}"#, v(2560.0, 1600.0)).unwrap();

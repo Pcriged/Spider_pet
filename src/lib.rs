@@ -10,6 +10,7 @@ pub mod config;
 pub mod diary;
 pub mod draw;
 pub mod duties;
+pub mod finding;
 pub mod fly;
 pub mod hunt;
 pub mod lettering;

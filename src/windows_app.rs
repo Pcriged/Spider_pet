@@ -3,11 +3,13 @@ use crate::digitizer::{self, Scroll};
 use crate::handle::{self, Hand};
 use crate::machine::{self, Toast};
 use crate::scout::{self, Answer, Ask};
+use crate::seeker;
 use spider_core::brain::Brain;
 use spider_core::carry::GRASP;
 use spider_core::api::{self, AgentState, Board, Desk, Errand, Order, Target, When};
 use spider_core::config::{self, Config};
 use spider_core::draw::Painter;
+use spider_core::finding::Found;
 use spider_core::mind::{Act, Button, Health, Mind, Mood, Rect, Senses};
 use spider_core::profiles::{Shelf, Soul, Wish};
 use spider_core::reminders;
@@ -21,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -266,6 +268,46 @@ fn window_titled(wanted: &str) -> Option<HWND> {
     let mut search = Search { wanted: wanted.trim().to_lowercase(), found: null_mut() };
     unsafe { EnumWindows(Some(visit), &raw mut search as LPARAM) };
     (!search.found.is_null()).then_some(search.found)
+}
+/// Where to look for something with a name: the windows with this in their title, or all of them, front to
+/// back. A terminal in front is where that was typed, so it is left out unless it is asked for.
+fn windows_to_search(title: Option<&str>) -> Vec<isize> {
+    unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if on_show(hwnd) && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0 && owner != std::process::id() {
+            (*(lp as *mut Vec<HWND>)).push(hwnd);
+        }
+        1
+    }
+    let mut all: Vec<HWND> = vec![];
+    unsafe { EnumWindows(Some(visit), &raw mut all as LPARAM) };
+    let class = |w: HWND| {
+        let mut name = [0u16; 64];
+        let n = unsafe { GetClassNameW(w, name.as_mut_ptr(), name.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&name[..n])
+    };
+    let front = unsafe { GetForegroundWindow() };
+    let typed_in = |w: HWND| w == front && ["CASCADIA_HOSTING_WINDOW_CLASS", "ConsoleWindowClass"].contains(&class(w).as_str());
+    let text = |w: HWND| {
+        let mut title = [0u16; 512];
+        let n = unsafe { GetWindowTextW(w, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
+        String::from_utf16_lossy(&title[..n]).to_lowercase()
+    };
+    let mut fit: Vec<HWND> = match title.map(|t| t.trim().to_lowercase()) {
+        Some(title) => {
+            let fit: Vec<HWND> = all.into_iter().filter(|w| text(*w).contains(&title)).collect();
+            let others: Vec<HWND> = fit.iter().copied().filter(|w| !typed_in(*w)).collect();
+            if others.is_empty() { fit } else { others }
+        }
+        None => {
+            // The taskbar is in front of everything, but seldom what is meant.
+            let (bar, rest): (Vec<HWND>, Vec<HWND>) = all.into_iter().partition(|w| ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"].contains(&class(*w).as_str()));
+            rest.into_iter().filter(|w| !typed_in(*w) && !text(*w).is_empty()).chain(bar).collect()
+        }
+    };
+    fit.truncate(16);
+    fit.into_iter().map(|w| w as isize).collect()
 }
 /// Every ordinary window on screen, front to back.
 fn survey() -> Vec<Window> {
@@ -686,6 +728,17 @@ fn colour_for(name: &str, taken: &[[u8; 3]]) -> [u8; 3] {
     (0..COLOURS.len()).map(|i| COLOURS[(first + i) % COLOURS.len()]).find(|c| !taken.contains(c)).unwrap_or(COLOURS[first])
 }
 
+/// Something being looked for by name, and for whom.
+struct Search {
+    who: Option<String>,
+    name: String,
+    window: Option<String>,
+    reply: Option<Sender<Result<serde_json::Value, String>>>,
+    found: Receiver<Found>,
+}
+/// Asked for the same again within so many seconds, it goes to the next one.
+const TURN_SECS: f32 = 60.0;
+
 struct Terrarium {
     home: PathBuf,
     popups: Popups,
@@ -698,6 +751,9 @@ struct Terrarium {
     /// Overrides the PC's real condition for a while.
     pretending: Option<(Health, f32)>,
     tray: NOTIFYICONDATAW,
+    search: Option<Search>,
+    /// What it was last asked to show, in which window, where that was, and when.
+    shown: Option<(String, Option<String>, Rect, Instant)>,
 }
 
 impl Terrarium {
@@ -804,6 +860,47 @@ impl Terrarium {
         Ok(serde_json::json!({ "said": said }))
     }
 
+    /// Begins to look for it, or says why not.
+    fn look_for(&mut self, name: &str, window: Option<&str>) -> Result<Receiver<Found>, String> {
+        if !self.visible {
+            return Err("the spider is hidden; \"Show / hide\" in the tray brings it back".into());
+        }
+        if !self.cfg.look {
+            return Err("I am not to look at other programs; \"Look where it steps\" in the tray allows it".into());
+        }
+        let windows = windows_to_search(window);
+        match window {
+            Some(title) if windows.is_empty() => Err(format!("no visible window titled \"{}\"", title.trim())),
+            _ => Ok(seeker::seek(name.into(), windows)),
+        }
+    }
+    /// Once what it was looking for is found, it is off to show it. True while it is still looking.
+    fn looking(&mut self) -> bool {
+        let Some(search) = &self.search else { return false };
+        let found = match search.found.try_recv() {
+            Err(TryRecvError::Empty) => return true,
+            other => other.unwrap_or_default(),
+        };
+        let Some(Search { who, name, window, reply, .. }) = self.search.take() else { return false };
+        let last = self.shown.as_ref().filter(|(n, w, _, at)| *n == name && *w == window && at.elapsed().as_secs_f32() < TURN_SECS).map(|s| &s.2);
+        let next = found.next(last);
+        let Some(mind) = self.find(&who, true).map(|i| &mut self.all[i].mind) else { return false };
+        let answer = match next {
+            Some((i, r)) => {
+                mind.show_where(r, cursor());
+                self.shown = Some((name, window, r, Instant::now()));
+                Ok(serde_json::json!({"nth": i + 1, "of": found.spots.len(), "box": [r.min.x, r.min.y, r.max.x - r.min.x, r.max.y - r.min.y]}))
+            }
+            None => {
+                let text = found.problem(&name);
+                mind.push(Act::Say { text: text.clone(), secs: 4.0 });
+                Err(text)
+            }
+        };
+        reply.map(|r| r.send(answer));
+        false
+    }
+
     /// False when it is time to go.
     fn follow(&mut self, Errand { who, order }: Errand) -> bool {
         let bring = !matches!(order, Order::Leave | Order::Stop | Order::PointDone | Order::DropWeb | Order::Set { .. } | Order::Toggle { .. } | Order::Dress { .. } | Order::Profile { .. } | Order::Act(Act::Done(_)));
@@ -812,6 +909,13 @@ impl Terrarium {
         if !matches!(order, Order::Act(Act::Done(_))) {
             c.since_order = 0.0;
         }
+        if let Order::Tap { name, window, reply } = order {
+            match self.look_for(&name, window.as_deref()) {
+                Ok(found) => self.search = Some(Search { who, name, window, reply, found }),
+                Err(e) => drop(reply.map(|r| r.send(Err(e)))),
+            }
+            return true;
+        }
         let trick = matches!(order, Order::Act(Act::Wave | Act::Hop | Act::Weave) | Order::Climb { .. } | Order::Hang { .. } | Order::Check { .. } | Order::CleanUp);
         match order {
             Order::Act(a) => c.mind.push(a),
@@ -819,6 +923,7 @@ impl Terrarium {
             Order::Stalk(on) => c.mind.hunt.on = on,
             Order::Point { target, text } => c.point(&target, text, &self.cfg),
             Order::PointDone => c.mind.stop_pointing(),
+            Order::Tap { .. } => {}
             Order::DropWeb => c.mind.drop_web(),
             Order::CleanUp => {
                 if !c.mind.tidy() {
@@ -953,7 +1058,7 @@ pub fn run() {
     let mut resident = Creature::new(None, 0, cfg.style.accent, &font, &cfg);
     resident.painter.style = cfg.style;
     let tray = tray_icon(resident.skin.hwnd, &resident.painter);
-    let mut t = Terrarium { popups: Popups::load(&home), shelf: Shelf::open(&home), home: home.clone(), cfg, font, all: vec![resident], visible: true, pretending: None, tray };
+    let mut t = Terrarium { popups: Popups::load(&home), shelf: Shelf::open(&home), home: home.clone(), cfg, font, all: vec![resident], visible: true, pretending: None, tray, search: None, shown: None };
     t.apply_settings();
     let mut fly_window = Overlay::new(w!("DesktopSpider"));
     let mut fly_canvas = Pixmap::new(1, 1).unwrap();
@@ -1155,7 +1260,9 @@ pub fn run() {
             }
         }
 
-        for errand in orders.try_iter() {
+        // What was ordered after something to look for waits its turn.
+        while !t.looking() {
+            let Ok(errand) = orders.try_recv() else { break };
             if !t.follow(errand) {
                 break 'life;
             }

@@ -19,6 +19,10 @@ const HELP: &str = r#"Talk to the desktop spider.
   spider progress <label> <percent | done | failed>
   spider point <window title> [text]  call for attention at a window; "spider point done" ends it
 
+  spider tap <name> [--in <window title>]
+                                      show where a button, link or text with that name is, without
+                                      clicking it; again for the next one
+
   spider web                          spin a web
   spider clean                        roll the web into a ball and toss it
   spider drop                         just let it fall
@@ -258,6 +262,14 @@ fn understand(words: &[&str]) -> Option<Value> {
         }
         "point" if words.get(1..) == Some(&["done"]) => json!({"do": "point_done"}),
         "point" => json!({"do": "point", "window": some(words.get(1)?.to_string())?, "text": rest(2)}),
+        "tap" => {
+            let cut = words.iter().position(|w| *w == "--in");
+            let mut command = json!({"do": "tap", "name": some(words[1..cut.unwrap_or(words.len()).max(1)].join(" "))?});
+            if let Some(i) = cut {
+                command["window"] = json!(some(rest(i + 1))?);
+            }
+            command
+        }
         "goto" => json!({"do": "goto", "at": [words.get(1)?.parse::<f32>().ok()?, words.get(2)?.parse::<f32>().ok()?]}),
         "scroll" => {
             let (sign, count) = match words.get(1) {
@@ -280,6 +292,14 @@ fn understand(words: &[&str]) -> Option<Value> {
         plain @ ("web" | "climb" | "hang" | "fly" | "treat" | "wave" | "hop" | "home" | "sleep" | "stop" | "forget" | "quit") if words.len() == 1 => json!({"do": plain}),
         _ => return None,
     })
+}
+
+/// If there are more of what it tapped on, that the same command goes to the next.
+fn which_one(reply: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(reply).ok()?;
+    let tapped = &reply["tapped"][0];
+    let (nth, of) = (tapped["nth"].as_u64()?, tapped["of"].as_u64()?);
+    (of > 1).then(|| format!("That is {nth} of {of}. Say it again for the next one."))
 }
 
 /// How much piped text a command has room for, if it takes any.
@@ -411,7 +431,7 @@ fn main() -> ExitCode {
                 if let Some(who) = who {
                     command["who"] = json!(who);
                 }
-                tell(command).map(|_| String::new())
+                tell(command).map(|reply| which_one(&reply).unwrap_or_default())
             }
             None => Err(format!("I don't understand \"{}\". \"spider help\" lists what I do.", plain.join(" "))),
         },
@@ -478,6 +498,11 @@ mod tests {
         assert_eq!(t("stalk off"), Some(json!({"do": "stalk", "on": false})));
         assert_eq!(t("think off"), Some(json!({"do": "set", "think": false})));
         assert_eq!(t("treat"), Some(json!({"do": "treat"})));
+        assert_eq!(t("tap Save as"), Some(json!({"do": "tap", "name": "Save as"})));
+        assert_eq!(t("tap Save as --in My Word"), Some(json!({"do": "tap", "name": "Save as", "window": "My Word"})));
+        assert!(t("tap").is_none() && t("tap --in Word").is_none() && t("tap Save --in").is_none());
+        assert_eq!(which_one(r#"{"ok": true, "tapped": [{"nth": 2, "of": 3}]}"#).unwrap(), "That is 2 of 3. Say it again for the next one.");
+        assert!(which_one(r#"{"ok": true, "tapped": [{"nth": 1, "of": 1}]}"#).is_none() && which_one(r#"{"ok": true}"#).is_none());
         assert_eq!(t("check"), Some(json!({"do": "check"})));
         assert_eq!(t("check battery"), Some(json!({"do": "check", "about": "battery"})));
         assert_eq!(t("forget"), Some(json!({"do": "forget"})));

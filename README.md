@@ -22,6 +22,7 @@ Run `spiderctl install` once. After that, in any terminal:
     spider run cargo build --release     run anything and show it as a progress web
     spider progress "Backup" 40%         or: done, failed
     spider point "Save As" "Needs you"   call for attention at a window
+    spider tap "Save as" --in Word       show where a button, link or text with that name is
     spider scroll down 5                 act out scrolling the window in front
     spider profile save sweet            keep this personality; load, back and new to try others
     spider treat                         let out a fly for what it just did, worth twice a petting
@@ -63,6 +64,12 @@ runs anything as usual and shows it. The first time it can only show that someth
 **Agents.** `spiderctl agent working|done|needs` is for hooks. Each project folder gets its own spider: it paces while the agent works, hops when it is done, and calls you over when it needs you. To connect Claude Code, merge `claude-code-hooks.json` into `~/.claude/settings.json`, with the path to your own `spiderctl.exe`.
 
 **Calling you over.** `point` at a `window` (part of its title), a `box` or a spot (`at`). It waits there with the message. If you have been away for `point_web_after_secs`, it weaves a web across the screen with every strand leading there. It ends when you click inside, when the window closes, or on `point_done`. Send it before starting anything that blocks on the answer.
+
+**Showing where something is.** `spider tap "Reply"`, or `{"do": "tap", "name": "Reply", "window": "Mail"}`, makes it run over to what is called that, tap on it three times and keep a foot on it for some seconds, or until your pointer is there. It points and never clicks, and stands beside small things rather than on them. The same command again within a minute goes to the next one.
+
+What is called just that comes before what only has it in its name, and things to click before mere text. It only goes to what can be seen: not to what is scrolled away or behind another window. Without `--in` it looks through all windows, front to back, and takes the best match; a terminal in front is left out, since that is where you typed it. `--in` takes part of a window's title and is surer. It says so when there is nothing to be found. For an agent the reply holds `nth`, `of` and the `box` on the screen, or an `error`, which makes "click this one" possible without a screenshot.
+
+It finds what a program tells screen readers, so not what games and some others paint themselves. Windows does the comparing: the spider hands it the name you gave, gets places back, and never learns what anything else is called. It looks for three seconds at most, on a thread of its own, and needs "Look where it steps". It never does this by itself, and it learns nothing from it.
 
 **Reminders.** `remind` with `in_mins` or `when` ("2026-12-25 09:00"), or edit `reminders.json`. It waits for you if you are away or in a fullscreen app.
 
@@ -115,7 +122,7 @@ It learns from you:
 
 What it was doing at the time gets most of the credit or blame, and what it did before that less, halving every 9 seconds. You can also train it: ask for a trick with `spider wave`, `hop`, `climb`, `hang`, `check`, `clean` or `web`, and how you take it counts as if it had thought of that itself. If you do nothing, asking means nothing. Whatever it starts while your hand is already on its way does not count. Clicking it, a plain `spider fly`, quitting it over the API and shutting down the PC mean nothing.
 
-**What it knows.** How busy you are with keys, mouse, clicks and scrolling, and how long since; what is where: the text cursor, the text box in use, the pointer, your last click, windows and screen edges; its web, whether that is torn or lies across your work, and how long since you came back or tore one; the time of day; whether the microphone or camera is in use; which program is in front, as a number that does not give its name; and for the spots it likes best, what is there: text box, text, button, list, picture, title bar, empty space or desktop. In the box you are typing in, also where the squiggles under misspelled words are. It never asks for names, titles, contents or keys, and nothing leaves this PC.
+**What it knows.** How busy you are with keys, mouse, clicks and scrolling, and how long since; what is where: the text cursor, the text box in use, the pointer, your last click, windows and screen edges; its web, whether that is torn or lies across your work, and how long since you came back or tore one; the time of day; whether the microphone or camera is in use; which program is in front, as a number that does not give its name; and for the spots it likes best, what is there: text box, text, button, list, picture, title bar, empty space or desktop. In the box you are typing in, also where the squiggles under misspelled words are. It never asks for names, titles, contents or keys, and nothing leaves this PC. (`spider tap` finds things by name, but there Windows compares them and only gives back places.)
 
 **What it remembers of the last hours.** Its last four choices, how long ago they were and how you took them; how often it did what it is considering in the last ten minutes or so, and how that went then and today; how often it was petted and moved over both spans, and how many things it did since you last responded; and where it was petted or moved from, near where it is and near where it would go. So it can tire of a trick that gets it nothing, or stay off a spot you cleared. This fades by itself and is kept across restarts in `brain.bin`; `lately` in `status.json` shows the four.
 
@@ -144,6 +151,7 @@ What it was doing at the time gets most of the credit or blame, and what it did 
 | `mind.rs` | What it is doing: act queue, travel, idling, calling for attention |
 | `wits.rs`, `brain.rs` | What it notices and could do, as numbers; the neural network and its memory |
 | `scout.rs` | What is at a spot, where typing goes, and where the squiggles are (Windows only) |
+| `seeker.rs`, `finding.rs` | Finding something by its name for `tap` (Windows only), and which of them comes next |
 | `spelling.rs` | Which misspelled words it has pointed out, and what became of them |
 | `shortcut.rs` | Reads a key combination such as "Ctrl+Alt+S" |
 | `nursery.rs`, `examples/raise.rs` | Simulated people, and raising the instincts in `instincts.bin` on them |

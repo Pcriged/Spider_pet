@@ -11,6 +11,8 @@ mod overlay;
 #[cfg(windows)]
 mod scout;
 #[cfg(windows)]
+mod seeker;
+#[cfg(windows)]
 mod windows_app;
 
 #[cfg(windows)]

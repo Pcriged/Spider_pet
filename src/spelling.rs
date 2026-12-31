@@ -108,6 +108,17 @@ fn alike(words: &[Rect], as_this: V) -> usize {
     words.iter().filter(|w| same_size(size(w), as_this)).count()
 }
 
+/// Which comes after the one that was `last`, in reading order, or else the first of them.
+pub fn in_turn(all: &[Rect], last: Option<&Rect>) -> Option<usize> {
+    let after = |w: &Rect| {
+        last.is_some_and(|l| {
+            let same_line = (w.min.y - l.min.y).abs() < size(l).y * 0.5;
+            if same_line { w.min.x > l.min.x + 3.0 } else { w.min.y > l.min.y }
+        })
+    };
+    all.iter().position(after).or((!all.is_empty()).then_some(0))
+}
+
 impl Proofs {
     /// The text may be different now, or somewhere else.
     pub fn touched(&mut self) {
@@ -193,13 +204,8 @@ impl Proofs {
     }
     /// The one after that it went to last, or else the first. Even one it had better leave alone.
     fn in_turn(&self) -> Option<Rect> {
-        let after = |w: &&Rect| {
-            self.last.as_ref().is_some_and(|(l, secs)| {
-                let same_line = (w.min.y - l.min.y).abs() < size(l).y * 0.5;
-                *secs < TURN_SECS && if same_line { w.min.x > l.min.x + 3.0 } else { w.min.y > l.min.y }
-            })
-        };
-        self.words().iter().find(after).or(self.words().first()).copied()
+        let last = self.last.as_ref().filter(|l| l.1 < TURN_SECS).map(|l| &l.0);
+        in_turn(self.words(), last).map(|i| self.words()[i])
     }
     /// It wants to be sure before it taps.
     pub fn look_again(&mut self) {

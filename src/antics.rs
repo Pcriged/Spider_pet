@@ -196,6 +196,55 @@ impl Mind {
             }
         }
     }
+    /// Somebody wants to know where this is.
+    pub fn show_where(&mut self, thing: Rect, pointer: V) {
+        let to = self.beside_word(self.middle_of(thing), pointer);
+        self.push(Act::Show { thing, to });
+    }
+    /// Where to tap on it. Near the edge it might as well be the button next to it that is meant.
+    fn middle_of(&self, thing: Rect) -> Rect {
+        let (mid, size) = ((thing.min + thing.max) * 0.5, thing.max - thing.min);
+        let half = v((size.x * 0.4).min(110.0 * self.body.s), size.y.min(90.0 * self.body.s)) * 0.5;
+        Rect { min: mid - half, max: mid + half }
+    }
+    /// Runs over, gives it three little taps and keeps a foot on it for a while. It never clicks.
+    pub(crate) fn show(&mut self, thing: Rect, to: V, dt: f32, pointer: V) {
+        if self.beats == 0 {
+            if !self.travel_to(to, dt) {
+                return;
+            }
+            (self.beats, self.clock) = (1, 0.0);
+        }
+        self.body.vel = V::default();
+        let inside = |x: f32, lo: f32, hi: f32| x.clamp((lo + 3.0).min(hi), (hi - 3.0).max(lo + 3.0).min(hi));
+        let middle = self.middle_of(thing);
+        let at = v(inside(self.body.pos.x, middle.min.x, middle.max.x), inside(self.body.pos.y, middle.min.y, middle.max.y));
+        if !self.body.turn_to((at - self.body.pos).angle(), 14.0, dt) && self.beats < 4 {
+            return self.clock = 0.0;
+        }
+        const TAP: f32 = 0.24;
+        let hand = self.hand_for(at);
+        let raised = self.beats < 4 && self.clock < TAP * 0.55;
+        self.body.legs[hand].hand = Some(if raised { self.wound_up(hand, at) } else { at });
+        if self.beats < 4 {
+            if self.clock > TAP {
+                self.emit(Fx::Here { at }, 0.8);
+                self.clock = 0.0;
+                self.beats += 1;
+            }
+            return;
+        }
+        // Whoever ordered it need not wait any longer.
+        while let Some(Act::Done(id)) = self.queue.front() {
+            self.finished = self.finished.max(*id);
+            self.queue.pop_front();
+        }
+        // Until they are there, or want something else.
+        let seen = thing.contains(pointer) && self.clock > 1.0;
+        if self.clock > if self.queue.is_empty() { 6.0 } else { 0.5 } || seen {
+            self.finish();
+        }
+    }
     /// The misspelled word it is tapping on right now.
     pub(crate) fn pointing_out(&self) -> Option<Rect> {
         if let (Some(Act::Tap { word, .. }), 2..) = (&self.now, self.beats) { Some(*word) } else { None }

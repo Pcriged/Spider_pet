@@ -63,6 +63,8 @@ pub enum Act {
     Check { to: V, topic: Topic },
     /// Go there and tap on this misspelled word.
     Tap { word: Rect, to: V },
+    /// Go there and tap on this thing, for somebody who wants to know where it is.
+    Show { thing: Rect, to: V },
     /// Go there because it wants to.
     Wander { to: V, pace: Pace },
     /// In a person's hand until `Mind::put_down`.
@@ -77,6 +79,8 @@ pub enum Fx {
     Ripple { at: V, button: Button },
     /// The kind that goes under a misspelled word.
     Squiggle { at: V },
+    /// Look here.
+    Here { at: V },
     Keycap { from: V, drift: V, label: String },
     Chevron { at: V, down: bool },
     Dust { at: V },
@@ -364,6 +368,7 @@ impl Mind {
                 Act::Kick { .. } => "kick",
                 Act::Check { .. } => "check",
                 Act::Tap { .. } => "tap",
+                Act::Show { .. } => "show",
                 Act::Wander { .. } => "wander",
                 Act::Carried => "carried",
                 Act::Leave => "leave",
@@ -729,7 +734,7 @@ impl Mind {
             && !matches!(self.travel, Some(Travel::Leap { .. }))
             && match &self.now {
                 None => true,
-                Some(Act::Goto(_) | Act::Wave | Act::Hop | Act::Say { .. } | Act::Home | Act::Click { .. } | Act::Type { .. } | Act::Key { .. } | Act::Perch { .. } | Act::Scroll { .. } | Act::Wander { .. } | Act::Check { .. } | Act::Tap { .. }) => true,
+                Some(Act::Goto(_) | Act::Wave | Act::Hop | Act::Say { .. } | Act::Home | Act::Click { .. } | Act::Type { .. } | Act::Key { .. } | Act::Perch { .. } | Act::Scroll { .. } | Act::Wander { .. } | Act::Check { .. } | Act::Tap { .. } | Act::Show { .. }) => true,
                 _ => false,
             };
         if !on_foot || senses.fullscreen || self.on_web() {
@@ -1221,6 +1226,7 @@ impl Mind {
             Act::Kick { target } => self.kick(target, dt),
             Act::Check { to, topic } => self.tell(to, topic, dt, pointer),
             Act::Tap { word, to } => self.tap_word(word, to, dt, pointer),
+            Act::Show { thing, to } => self.show(thing, to, dt, pointer),
             Act::Wander { to, pace } => {
                 if self.wander(to, pace, dt) {
                     self.finish();
@@ -1425,6 +1431,7 @@ impl Mind {
             (None, _) if self.fly.is_some() => self.fly.as_ref().map_or(pointer, |f| f.pos),
             (Some(Act::Weave), _) => self.web.as_ref().and_then(Web::next_stop).unwrap_or(pointer),
             (Some(Act::Tap { word, .. }), _) if self.beats < 5 => (word.min + word.max) * 0.5,
+            (Some(Act::Show { thing, .. }), _) if self.beats < 4 => (thing.min + thing.max) * 0.5,
             (Some(_), false) => self.last_touch,
             _ => pointer,
         };

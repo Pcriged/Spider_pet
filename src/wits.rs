@@ -1946,6 +1946,39 @@ mod tests {
         assert!((0..600).all(|_| { m.tick(1.0 / 60.0, senses(v(1800.0, 100.0))); !m.wants_to_look_over() }));
     }
     #[test]
+    fn it_shows_where_something_is_and_stays_off_it() {
+        let screen = |x, y, w, h| Rect { min: v(x, y), max: v(x + w, y + h) };
+        // A button, one in the corner, and a picture that fills half the screen.
+        for thing in [screen(700.0, 400.0, 80.0, 30.0), screen(1860.0, 4.0, 50.0, 24.0), screen(100.0, 100.0, 900.0, 800.0)] {
+            let mut m = thinker();
+            m.start_whim(Act::Wander { to: v(1500.0, 900.0), pace: Pace::Stroll });
+            m.show_where(thing, v(1200.0, 700.0));
+            m.push(Act::Done(7));
+            let (mid, size) = ((thing.min + thing.max) * 0.5, thing.max - thing.min);
+            let (mut taps, mut stood) = (0, 0);
+            for _ in 0..240 {
+                m.tick(1.0 / 60.0, senses(v(1200.0, 700.0)));
+                taps += m.effects.iter().filter(|e| matches!(e.fx, Fx::Here { at } if e.age == 0.0 && thing.contains(at) && (at.x - mid.x).abs() < size.x * 0.25)).count();
+                assert!(!m.effects.iter().any(|e| matches!(e.fx, Fx::Ripple { .. })), "that would look like a click");
+                stood += (m.doing() == "show" && m.beats == 4) as i32;
+            }
+            assert_eq!(taps, 3, "{thing:?}");
+            assert!(stood > 60 && m.doing() == "show", "it waits to be seen");
+            assert_eq!(m.finished, 7, "nobody has to wait for that");
+            if thing.max.x - thing.min.x < 200.0 {
+                // Its body is what catches the mouse.
+                let gap = m.body.pos.dist(v(m.body.pos.x.clamp(thing.min.x, thing.max.x), m.body.pos.y.clamp(thing.min.y, thing.max.y)));
+                assert!(gap > 24.0 * m.body.s, "it stands in the way: {gap}");
+            }
+            // The next one does not have to wait, and once they are there it is done.
+            m.show_where(thing, v(1200.0, 700.0));
+            for _ in 0..150 { m.tick(1.0 / 60.0, senses(v(1200.0, 700.0))); }
+            assert!(m.queue.is_empty() && m.doing() == "show");
+            for _ in 0..120 { m.tick(1.0 / 60.0, senses((thing.min + thing.max) * 0.5)); }
+            assert_ne!(m.doing(), "show");
+        }
+    }
+    #[test]
     fn asked_for_the_words_it_goes_through_them() {
         let words = [word(700.0, 400.0, 64.0), word(900.0, 400.0, 85.0), word(600.0, 460.0, 71.0)];
         let mut m = writer(&words);

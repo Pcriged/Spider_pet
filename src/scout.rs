@@ -2,7 +2,8 @@
 //! It asks the same interface that screen readers use, and only for kinds, places and which one
 //! has the keyboard, and in the box being written in for the places of the squiggles under misspelled
 //! words. Names and contents of things are never asked for, with one exception: which app a
-//! notification pop-up comes from, which is written apart from what it says.
+//! notification pop-up comes from, which is written apart from what it says. Finding something by its
+//! name is up to `seeker.rs`, and there it is Windows that compares them.
 //!
 //! Every answer comes from the program being looked at, so this happens on a thread of its own,
 //! seldom, and with a limit on how long it may take. A browser that has been asked once keeps the
@@ -63,7 +64,7 @@ pub fn start() -> (Sender<Ask>, Receiver<Answer>) {
     std::thread::spawn(move || unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
-        let eyes = Eyes::open();
+        let eyes = Eyes::open(ANSWER_LIMIT_MS);
         let mut checked: Option<Instant> = None;
         loop {
             let ask = match asks.recv_timeout(DEVICES_EVERY) {
@@ -105,17 +106,17 @@ pub fn start() -> (Sender<Ask>, Receiver<Answer>) {
 // The bindings used here have no COM interfaces, so these are the few methods needed, by their
 // place in the tables of UIAutomationClient.h and oleacc.h.
 type Table = *const *const c_void;
-struct Com(*mut Table);
+pub(crate) struct Com(*mut Table);
 impl Com {
-    unsafe fn method<F: Copy>(&self, place: usize) -> F {
+    pub(crate) unsafe fn method<F: Copy>(&self, place: usize) -> F {
         debug_assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*const c_void>());
         std::mem::transmute_copy(&*(*self.0).add(place))
     }
-    fn raw(&self) -> *mut c_void {
+    pub(crate) fn raw(&self) -> *mut c_void {
         self.0.cast()
     }
     /// What a call handed over, which is nothing when a program does not answer in time.
-    fn owned(result: i32, p: *mut c_void) -> Option<Com> {
+    pub(crate) fn owned(result: i32, p: *mut c_void) -> Option<Com> {
         // Not `then_some`: that would make one of nothing first, and then let go of it.
         (result >= 0 && !p.is_null()).then(|| Com(p.cast()))
     }
@@ -127,17 +128,17 @@ impl Drop for Com {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Variant {
-    kind: u16,
-    pad: [u16; 3],
-    value: [u64; 2],
+pub(crate) struct Variant {
+    pub kind: u16,
+    pub pad: [u16; 3],
+    pub value: [u64; 2],
 }
-const VT_I4: u16 = 3;
-const VT_BSTR: u16 = 8;
-const VT_BOOL: u16 = 11;
+pub(crate) const VT_I4: u16 = 3;
+pub(crate) const VT_BSTR: u16 = 8;
+pub(crate) const VT_BOOL: u16 = 11;
 const VT_UNKNOWN: u16 = 13;
 const VT_NUMBERS: u16 = 0x2003;
-const NOTHING: Variant = Variant { kind: 0, pad: [0; 3], value: [0; 2] };
+pub(crate) const NOTHING: Variant = Variant { kind: 0, pad: [0; 3], value: [0; 2] };
 
 const UIA: GUID = GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
 const UIA8: GUID = GUID::from_u128(0xe22ad333_b25f_460c_83d0_0581107395c9);
@@ -146,8 +147,8 @@ const IID_UIA2: GUID = GUID::from_u128(0x34723aff_0c9d_49d0_9896_7ab52df8cd8a);
 const IID_TEXT: GUID = GUID::from_u128(0x32eba289_3583_42c9_9c59_3b6d9a1e9b6a);
 const IID_ACCESSIBLE: GUID = GUID::from_u128(0x618736e0_3c3d_11cf_810c_00aa00389b71);
 
-struct Eyes {
-    uia: Com,
+pub(crate) struct Eyes {
+    pub uia: Com,
     wanted: Com,
     /// What finds the sender of a pop-up, and its close button.
     sender: Option<Com>,
@@ -165,8 +166,19 @@ struct Thing {
     document: bool,
 }
 
+/// What to be told of everything that is found.
+unsafe fn request(uia: &Com, properties: &[i32]) -> Option<Com> {
+    let mut p = null_mut();
+    let result = uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(20)(uia.raw(), &mut p);
+    let wanted = Com::owned(result, p)?;
+    for property in properties {
+        wanted.method::<unsafe extern "system" fn(*mut c_void, i32) -> i32>(3)(wanted.raw(), *property);
+    }
+    Some(wanted)
+}
 impl Eyes {
-    unsafe fn open() -> Option<Eyes> {
+    /// No program gets longer than this to answer.
+    pub(crate) unsafe fn open(limit_ms: u32) -> Option<Eyes> {
         let make = |class: &GUID, face: &GUID| {
             let mut p = null_mut();
             let result = CoCreateInstance(class, null_mut(), CLSCTX_INPROC_SERVER, face, &mut p);
@@ -176,18 +188,13 @@ impl Eyes {
             Some(uia) => {
                 // The default is to wait for a stuck program for many seconds.
                 type Put = unsafe extern "system" fn(*mut c_void, u32) -> i32;
-                uia.method::<Put>(61)(uia.raw(), ANSWER_LIMIT_MS);
-                uia.method::<Put>(63)(uia.raw(), ANSWER_LIMIT_MS);
+                uia.method::<Put>(61)(uia.raw(), limit_ms);
+                uia.method::<Put>(63)(uia.raw(), limit_ms);
                 uia
             }
             None => make(&UIA, &IID_UIA)?,
         };
-        let mut p = null_mut();
-        let result = uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(20)(uia.raw(), &mut p);
-        let wanted = Com::owned(result, p)?;
-        for property in [UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_ProcessIdPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_ValueIsReadOnlyPropertyId, UIA_IsPasswordPropertyId] {
-            wanted.method::<unsafe extern "system" fn(*mut c_void, i32) -> i32>(3)(wanted.raw(), property);
-        }
+        let wanted = request(&uia, &[UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_ProcessIdPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_ValueIsReadOnlyPropertyId, UIA_IsPasswordPropertyId])?;
         let part_called = |id: *const u16| {
             let id = SysAllocString(id);
             let called = Variant { kind: VT_BSTR, pad: [0; 3], value: [id as u64, 0] };
@@ -201,6 +208,9 @@ impl Eyes {
         let result = uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(55)(uia.raw(), &mut p);
         let partly = Com::owned(result, p);
         Some(Eyes { uia, wanted, sender, close, partly })
+    }
+    pub(crate) unsafe fn request(&self, properties: &[i32]) -> Option<Com> {
+        request(&self.uia, properties)
     }
 
     /// None if it could not be told.
