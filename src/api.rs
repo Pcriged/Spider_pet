@@ -53,7 +53,7 @@ pub enum Order {
     Remind { text: String, secs: f32, when: When },
     TestToast,
     Startup(bool),
-    Toggle { climb: Option<bool>, flies: Option<bool>, health: Option<bool>, kick_notifications: Option<bool>, follow_scroll: Option<bool>, pick_up: Option<bool>, think: Option<bool>, look: Option<bool> },
+    Toggle { climb: Option<bool>, flies: Option<bool>, health: Option<bool>, kick_notifications: Option<bool>, follow_scroll: Option<bool>, tap_typos: Option<bool>, pick_up: Option<bool>, think: Option<bool>, look: Option<bool> },
     /// Change what it looks like, for good.
     Dress { style: Style, size: Option<f32> },
     /// Save it as it is, become another one or go back.
@@ -138,6 +138,7 @@ struct Command {
     health: Option<bool>,
     kick_notifications: Option<bool>,
     follow_scroll: Option<bool>,
+    tap_typos: Option<bool>,
     pick_up: Option<bool>,
     think: Option<bool>,
     look: Option<bool>,
@@ -205,7 +206,7 @@ pub fn help() -> Value {
             {"do": "feel", "hot": true, "tired": true, "loaded": true},
             {"do": "test_toast"},
             {"do": "startup", "on": true},
-            {"do": "set", "auto": true, "hide_from_capture": false, "size": 1.0, "visible": true, "web_after_mins": 2, "climb": true, "flies": true, "health": true, "kick_notifications": false, "follow_scroll": true, "pick_up": true, "think": true, "look": true},
+            {"do": "set", "auto": true, "hide_from_capture": false, "size": 1.0, "visible": true, "web_after_mins": 2, "climb": true, "flies": true, "health": true, "kick_notifications": false, "follow_scroll": true, "tap_typos": true, "pick_up": true, "think": true, "look": true},
             {"do": "forget"},
             {"do": "quit"}
         ]
@@ -344,7 +345,7 @@ pub fn parse(body: &str, screen: V) -> Result<Vec<Errand>, String> {
     for item in items {
         let c: Command = serde_json::from_value(item).map_err(|e| e.to_string())?;
         let who = c.who.as_deref().map(|w| w.trim().chars().take(24).collect::<String>()).filter(|w| !w.is_empty());
-        let toggle = Order::Toggle { climb: c.climb, flies: c.flies, health: c.health, kick_notifications: c.kick_notifications, follow_scroll: c.follow_scroll, pick_up: c.pick_up, think: c.think, look: c.look };
+        let toggle = Order::Toggle { climb: c.climb, flies: c.flies, health: c.health, kick_notifications: c.kick_notifications, follow_scroll: c.follow_scroll, tap_typos: c.tap_typos, pick_up: c.pick_up, think: c.think, look: c.look };
         let setting = c.verb == "set";
         errands.push(Errand { who: who.clone(), order: understand(c, screen)? });
         if setting {

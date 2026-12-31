@@ -198,7 +198,7 @@ impl Painter {
     pub fn paint(&self, pm: &mut Pixmap, mind: &Mind, screen: Rect) {
         pm.fill(Color::TRANSPARENT);
         let sheet = &mut Sheet { pm, origin: Self::origin(mind) };
-        for e in mind.effects.iter().filter(|e| matches!(e.fx, Fx::Ripple { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
+        for e in mind.effects.iter().filter(|e| matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
             self.effect(sheet, e, mind.body.s);
         }
         if let Some(page) = &mind.page {
@@ -209,7 +209,7 @@ impl Painter {
             self.sack(sheet, mind);
         }
         self.spider(sheet, mind);
-        for e in mind.effects.iter().filter(|e| !matches!(e.fx, Fx::Ripple { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
+        for e in mind.effects.iter().filter(|e| !matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
             self.effect(sheet, e, mind.body.s);
         }
         if let Some((text, left)) = &mind.bubble {
@@ -694,6 +694,13 @@ impl Painter {
                 sheet.ring(*at, (4.0 + 24.0 * out) * s, 5.0 * fade * s + 0.6, &solid([20, 20, 26], fade * 0.35));
                 sheet.ring(*at, (4.0 + 24.0 * out) * s, 3.2 * fade * s + 0.4, &solid(c, fade));
                 sheet.dot(*at, 5.0 * fade * s, &solid(c, fade * 0.8));
+            }
+            Fx::Squiggle { at } => {
+                // Starts under its foot and runs out to both sides.
+                let long = 22.0 * out * s;
+                let pts: Vec<V> = (0..=16).map(|i| i as f32 / 8.0 - 1.0).map(|x| *at + v(x * long, (x * 12.0).sin() * 2.6 * s)).collect();
+                sheet.line(&pts, 4.4 * s, &solid([20, 20, 26], fade * 0.3));
+                sheet.line(&pts, 2.4 * s, &solid([240, 72, 72], (fade * 1.6).min(1.0)));
             }
             Fx::Dust { at } => {
                 for i in 0..10 {

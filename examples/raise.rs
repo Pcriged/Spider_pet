@@ -1,12 +1,13 @@
 //! Raises spiders on simulated people and keeps what they learned as the instincts every new
 //! spider hatches with: `cargo run --release --example raise`, then build again.
-//! `raise tell` leaves the instincts as they are and only adds what to make of telling how the PC is
-//! doing. The same can be done for whatever is added next.
+//! `raise tap` leaves the instincts as they are and only adds what to make of pointing out misspelled
+//! words, the newest thing it can do. `raise tell` does the same for telling how the PC is doing and has
+//! to be followed by the other.
 //! `raise check` only reports how the present instincts do, on people it has never met.
 use spider_core::brain::{instincts_file, Brain, Lesson, Net, Teacher, HEADS};
 use spider_core::nursery::{spider, Days, Person, Temper};
 use spider_core::vec2::Rng;
-use spider_core::wits::{INPUTS, TELL_INPUT};
+use spider_core::wits::{INPUTS, TAP_INPUT, TELL_INPUT};
 
 const PUPILS: u32 = 96;
 const HOURS: f32 = 4.0;
@@ -75,7 +76,7 @@ fn school(nets: &[Net], all: &[Lesson], round: u32, from: usize, steps: usize) -
 
 fn report(name: &str, days: Days) {
     let [p, m, a] = days.per_hour();
-    println!("{name:<34} petted {p:5.2}  moved {m:5.2}  sent away {a:5.3}  worth {:5.2} per hour, rolled up {:3.0}% of {} webs; of {} spun {} broken early, {} lasted; told {:?}", days.worth(), days.cleaned as f32 * 100.0 / days.webs.max(1) as f32, days.webs, days.fates[0], days.fates[1], days.fates[2], days.told);
+    println!("{name:<34} petted {p:5.2}  moved {m:5.2}  sent away {a:5.3}  worth {:5.2} per hour, rolled up {:3.0}% of {} webs; of {} spun {} broken early, {} lasted; told {:?}, tapped {} and {} fixed", days.worth(), days.cleaned as f32 * 100.0 / days.webs.max(1) as f32, days.webs, days.fates[0], days.fates[1], days.fates[2], days.told, days.tapped, days.fixed);
 }
 /// Strangers: seeds no pupil has had.
 fn meet(brain: impl Fn() -> Option<Brain> + Sync, temper: impl Fn(u32) -> Temper + Sync, warm_up: f32) -> Days {
@@ -95,17 +96,22 @@ fn main() {
     let stranger = |i: u32| Temper::ordinary(&mut Rng::new(77_777 + i * 31));
     let random = || Brain::with((0..HEADS).map(|h| Net::random(&mut Rng::new(99 + h as u32))).collect());
     let task = std::env::args().nth(1);
-    if task.as_deref() == Some("tell") {
+    let only_new = match task.as_deref() {
+        Some("tell") => Some((TELL_INPUT, 20)),
+        Some("tap") => Some((TAP_INPUT, 40)),
+        _ => None,
+    };
+    if let Some((from, seed)) = only_new {
         let mut nets = Brain::hatch().instincts();
         // What it was already born with on this does not count, so that this can be done over.
-        nets.iter_mut().for_each(|n| n.forget_from(TELL_INPUT));
+        nets.iter_mut().for_each(|n| n.forget_from(from));
         let mut all: Vec<Lesson> = vec![];
         for round in 0..6 {
             let began = std::time::Instant::now();
-            let (lessons, days) = generation(&nets, 20 + round);
-            all.extend(lessons.into_iter().filter(|l| l.x[TELL_INPUT] != 0));
+            let (lessons, days) = generation(&nets, seed + round);
+            all.extend(lessons.into_iter().filter(|l| l.x[from] != 0));
             report(&format!("generation {round}, {} lessons so far", all.len()), days);
-            nets = school(&nets, &all, round, TELL_INPUT, 2500);
+            nets = school(&nets, &all, round, from, 2500);
             println!("   {:.0}s", began.elapsed().as_secs_f32());
         }
         std::fs::write("src/instincts.bin", instincts_file(&nets)).unwrap();

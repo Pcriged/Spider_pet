@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TRAY: u32 = WM_APP + 1;
 /// On/off entries of the tray menu; the position in this list is also the bit that ticks it.
-const SWITCHES: [(*const u16, fn(&mut Config) -> &mut bool); 10] = [
+const SWITCHES: [(*const u16, fn(&mut Config) -> &mut bool); 11] = [
     (w!("Act out remote control"), |c| &mut c.auto),
     (w!("Think for itself"), |c| &mut c.think),
     (w!("Look where it steps"), |c| &mut c.look),
@@ -49,6 +49,7 @@ const SWITCHES: [(*const u16, fn(&mut Config) -> &mut bool); 10] = [
     (w!("Show how the PC is doing"), |c| &mut c.health),
     (w!("Kick notifications away"), |c| &mut c.kick_notifications),
     (w!("Help me scroll"), |c| &mut c.follow_scroll),
+    (w!("Tap on misspelled words"), |c| &mut c.tap_typos),
     (w!("Let me pick it up"), |c| &mut c.pick_up),
 ];
 const MENU_STARTUP: usize = 20;
@@ -669,6 +670,7 @@ impl Creature {
                 "lately": b.diary.latest().map(|p| serde_json::json!({"did": spider_core::diary::NAMES[p.deed], "secs_ago": p.since_begin.round(), "taken": (p.felt * 100.0).round() / 100.0})).collect::<Vec<_>>(),
                 "since_response": b.diary.ignored(),
                 "webs": {"ended": b.webs.spun, "broken_within_2_min": b.webs.broken, "up_5_min_or_more": b.webs.lasted, "average_secs": (b.webs.secs / b.webs.spun.max(1) as f32).round(), "longest_secs": b.webs.longest.round(), "last_secs": b.webs.last.round()},
+                "words": {"fixed": b.words.fixed, "left": b.words.left},
             })),
             "job": m.job.as_ref().map(|j| serde_json::json!({"label": j.label, "value": j.value})),
         })
@@ -879,7 +881,8 @@ impl Terrarium {
             },
             Order::TestToast => machine::show_toast(&self.tray, "Test notification", "The spider should boot this one off the screen."),
             Order::Startup(on) => machine::start_with_windows(on),
-            Order::Toggle { climb, flies, health, kick_notifications, follow_scroll, pick_up, think, look } => {
+            Order::Toggle { climb, flies, health, kick_notifications, follow_scroll, tap_typos, pick_up, think, look } => {
+                self.cfg.tap_typos = tap_typos.unwrap_or(self.cfg.tap_typos);
                 self.cfg.look = look.unwrap_or(self.cfg.look);
                 self.cfg.think = think.unwrap_or(self.cfg.think);
                 self.cfg.pick_up = pick_up.unwrap_or(self.cfg.pick_up);
@@ -967,7 +970,7 @@ pub fn run() {
     let http_error = api::serve_http(t.cfg.port, desk.clone()).err().map(|e| e.to_string());
 
     let (ask, answers) = scout::start();
-    let (mut ticket, mut look_ms) = (0u32, 0.0f32);
+    let (mut ticket, mut look_ms, mut proof_ms) = (0u32, 0.0f32, 0.0f32);
     let (mut front, mut curious_where, mut since_focus, mut since_box, mut since_saved): (HWND, bool, f32, f32, f32) = (null_mut(), true, 0.0, 0.0, 0.0);
     let mut presence = Presence::default();
     let mut watcher = Watcher::default();
@@ -1240,6 +1243,10 @@ pub fn run() {
                     mind.wits.scene.caret = caret;
                     mind.wits.scene.field = field.unwrap_or(mind.wits.scene.field);
                 }
+                Answer::Proof { proof, millis } => {
+                    proof_ms = millis;
+                    mind.looked_over(proof);
+                }
                 Answer::PopUp { shown, from, close } => {
                     let over = toast.as_mut().and_then(|pop_up| pop_up.seen(shown, from, close));
                     if over.is_some_and(|notice| t.popups.learn(&notice)) {
@@ -1274,6 +1281,11 @@ pub fn run() {
                     }
                     (since_focus, curious_where) = (0.0, false);
                     let _ = ask.send(Ask::Focus { box_too: box_too && t.cfg.look, closely: t.cfg.look });
+                }
+                if !t.cfg.look || !t.cfg.tap_typos {
+                    mind.looked_over(None);
+                } else if mind.wants_to_look_over() {
+                    let _ = ask.send(Ask::Proofread);
                 }
             }
         }
@@ -1334,7 +1346,7 @@ pub fn run() {
             "screen": [screen.x, screen.y], "display_scale": display_scale(), "size": t.cfg.size, "style": t.cfg.style, "profile": t.shelf.loaded(), "visible": t.visible,
             "auto": t.cfg.auto, "stalking": t.all[0].mind.hunt.on, "climb": t.cfg.climb, "flies": t.cfg.flies, "health": t.cfg.health,
             "follow_scroll": t.cfg.follow_scroll, "touch_surfaces": surfaces, "last_scroll": last_scroll.map(|(by, down, when)| serde_json::json!({"by": by, "down": down > 0.0, "secs_ago": when.elapsed().as_secs()})),
-            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
+            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "tap_typos": t.cfg.tap_typos, "typos": {"in_sight": t.all[0].mind.typos_in_sight(), "look_ms": (proof_ms * 10.0).round() / 10.0}, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
             "remote_control_active": watcher.agent_active(), "untouched_secs": untouched_secs().round(), "person_away_secs": presence.away.round(),
             "windows": scenery.iter().filter(|w| w.solid()).count(), "fullscreen_app": fullscreen, "fly": t.all[0].mind.fly.as_ref().map(|f| format!("{:?}", f.flight)),
             "pc": doctor.readings(), "http_port": t.cfg.port, "http_error": http_error,

@@ -3,9 +3,10 @@
 //! only where things are, what sort they are and how busy the person is.
 use crate::body::Stance;
 use crate::brain::{Brain, Input, MOVED, PETTED, SENT_AWAY, TREATED, WEB_SECS};
-use crate::diary::{CHECK, NAMES, NOTES, WEAVE};
+use crate::diary::{CHECK, NAMES, NOTES, TAP, WEAVE};
 use crate::mind::{Act, Fx, Mind, Mood, Rect, Senses};
 use crate::scenery::{top_at, Window};
+use crate::spelling::{Outcome, Proof, Proofs};
 use crate::vec2::{v, V};
 use crate::vitals::{Rounds, Topic, TOPICS};
 use crate::web::Web;
@@ -81,6 +82,8 @@ pub enum Deed {
     Weave { to: V, plan: Plan },
     /// Go and tell how this is doing.
     Check { to: V, topic: Topic },
+    /// Point out this misspelled word. Decided on the spot when there is one, like webs.
+    Tap { to: V, word: Rect },
 }
 /// A web it might spin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -107,6 +110,7 @@ impl Deed {
             Deed::Hang { .. } => 9,
             Deed::Weave { .. } => WEAVE,
             Deed::Check { .. } => CHECK,
+            Deed::Tap { .. } => TAP,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -201,6 +205,7 @@ pub struct Wits {
     /// Seconds before it thinks about spinning one again.
     web_doubts: f32,
     pub(crate) rounds: Rounds,
+    pub(crate) proofs: Proofs,
     /// Tricks somebody asked for that are still in the queue, whether it is at one now, and how
     /// long since the last was asked for.
     pub(crate) wanted: Vec<Act>,
@@ -246,6 +251,7 @@ impl Default for Wits {
             web_up: None,
             web_doubts: 0.0,
             rounds: Rounds::default(),
+            proofs: Proofs::default(),
             wanted: vec![],
             asked: false,
             since_asked: 1e6,
@@ -253,6 +259,13 @@ impl Default for Wits {
             head_secs: 0.0,
             stroke: Stroke::default(),
         }
+    }
+}
+
+impl Wits {
+    /// Keys are coming one after the other.
+    pub(crate) fn busy_writing(&self) -> bool {
+        self.typing > 0.6
     }
 }
 
@@ -267,11 +280,15 @@ const SCREENS: usize = 3;
 const WEAVING: usize = 15 + WEB_APPS + SCREENS + 2;
 const TELL_APPS: usize = 8;
 const TELLING: usize = 1 + 2 * TOPICS.len() + 9 + TELL_APPS;
+const TAP_APPS: usize = 8;
+const TAPPING: usize = 15 + TAP_APPS;
 /// The first of those about spinning a web, on for that and off for everything else.
 pub const WEB_INPUT: usize = 24 + APPS + 8 + KINDS + 9 + 17 + KINDS + 8 + PLACES + APP_KINDS + WEBS + TITLES + NOTES;
 /// The same for telling how the PC is doing.
 pub const TELL_INPUT: usize = WEB_INPUT + WEAVING;
-pub const INPUTS: usize = TELL_INPUT + TELLING;
+/// And for pointing out a misspelled word.
+pub const TAP_INPUT: usize = TELL_INPUT + TELLING;
+pub const INPUTS: usize = TAP_INPUT + TAPPING;
 
 /// Pointer distance, in body units, that counts as touching it.
 const TOUCH: f32 = 34.0;
@@ -290,6 +307,9 @@ const WHIMSY: f32 = 0.02;
 const EFFORT: [f32; 2] = [0.025, 0.015];
 /// Seconds before it reconsiders spinning a web, when it would rather not.
 const WEB_DOUBT_SECS: [f32; 2] = [40.0, 80.0];
+/// The same for a misspelled word, and how long after a key it may still be welcome.
+const WORD_DOUBT_SECS: [f32; 2] = [7.0, 15.0];
+const WORD_SECS: [f32; 2] = [1.1, 45.0];
 /// Seconds without the person after which there is nobody to please.
 const ALONE_SECS: f32 = 90.0;
 
@@ -340,16 +360,80 @@ impl Mind {
             self.wits.since_first_key = 0.0;
         }
         self.wits.since_key = 0.0;
+        self.wits.proofs.touched();
+    }
+    /// Whether somebody should look for misspelled words in the box being written in, and answer with
+    /// `looked_over`.
+    pub fn wants_to_look_over(&mut self) -> bool {
+        self.wits.brain.is_some() && !self.wits.hidden && self.wits.scene.field.is_some() && self.wits.proofs.curious()
+    }
+    /// Misspelled words in that box; None if there is no telling.
+    pub fn typos_in_sight(&self) -> Option<usize> {
+        self.wits.proofs.in_sight()
+    }
+    /// None if there is no telling.
+    pub fn looked_over(&mut self, proof: Option<Proof>) {
+        let how = self.wits.proofs.looked(proof);
+        self.word_fared(how);
+    }
+    fn word_fared(&mut self, how: Option<Outcome>) {
+        let Some(how) = how else { return };
+        if let Some(brain) = &mut self.wits.brain {
+            brain.word_fared(how, &mut self.rng);
+        }
+        self.wits.proofs.doubts = if how == Outcome::Fixed { 0.0 } else { 8.0 };
+        let free = self.now.is_none() || self.whim && matches!(self.now, Some(Act::Wander { .. } | Act::Tap { .. }));
+        if how == Outcome::Fixed && self.wits.proofs.left_over() == 0 && free && self.body.stance == Stance::Ground && self.queue.is_empty() && self.alert.is_none() {
+            self.abandon();
+            self.cheer();
+            self.wits.musing = Musing::Rest(3.0);
+        }
+    }
+    /// Whether to point out a misspelled word, now that the person has paused, and which.
+    fn feels_like_tapping(&mut self, senses: Senses) -> bool {
+        let w = &self.wits;
+        // Where it was put it stays, and in a call others may be looking on.
+        if w.proofs.doubts > 0.0 || self.staying > 0.0 || w.since_key < WORD_SECS[0] || w.since_key > WORD_SECS[1] || w.scene.microphone || w.scene.camera || w.scene.dragging {
+            return false;
+        }
+        let Some(word) = w.proofs.next(self.body.pos) else { return false };
+        // There are too few of these to stay of one mind for long.
+        self.wits.head = (self.rng.unit() * crate::brain::HEADS as f32) as usize;
+        let to = self.beside_word(word, senses.pointer);
+        let (deed, sight) = (Deed::Tap { to, word }, self.glance(to));
+        let hopes = self.hope(&deed, sight, senses);
+        // Against leaving it, which is worth nothing either way.
+        if hopes + self.whim_of_the_moment() < self.whim_of_the_moment() {
+            self.wits.proofs.doubts = self.rng.range(WORD_DOUBT_SECS[0], WORD_DOUBT_SECS[1]);
+            return false;
+        }
+        let x = self.describe(&deed, sight, senses);
+        self.wits.thought = Some(Thought { deed, onto: sight.kind, hopes, staying: 0.0, considered: 2 });
+        if let Some(brain) = &mut self.wits.brain {
+            brain.begin(x);
+            brain.diary.begin(TAP, to);
+            brain.points_out(&mut self.rng);
+        }
+        self.wits.proofs.set_out(word);
+        self.wits.here = sight;
+        self.wits.since_trip = 0.0;
+        self.wits.musing = Musing::Rest(self.rng.range(1.5, 4.0));
+        self.quiet = 0.0;
+        self.start_whim(Act::Tap { word, to });
+        true
     }
     pub fn person_clicked(&mut self, at: V) {
         self.wits.clicks = (self.wits.clicks + 0.35).min(1.0);
         self.wits.clicked = Some(at);
+        // Perhaps on a better spelling.
+        self.wits.proofs.touched();
         if at.dist(self.body.pos) < 130.0 * self.body.s {
             self.startle();
         }
     }
     pub fn person_scrolled(&mut self) {
         self.wits.scrolling = 1.0;
+        self.wits.proofs.touched();
     }
     pub fn person_switched(&mut self) {
         self.wits.scene.app_secs = 0.0;
@@ -649,6 +733,9 @@ impl Mind {
         if self.feel_stroke(was, senses, dt) {
             self.petted();
         }
+        let on_its_way = matches!(self.now, Some(Act::Tap { .. }));
+        let how = self.wits.proofs.tick(dt, self.wits.scene.app, senses.untouched < 8.0, on_its_way);
+        self.word_fared(how);
         if (began && near_words) || rushed {
             self.startle();
         }
@@ -753,6 +840,9 @@ impl Mind {
         if self.wits.head_secs <= 0.0 {
             self.wits.head = (self.rng.unit() * crate::brain::HEADS as f32) as usize;
             self.wits.head_secs = self.rng.range(120.0, 400.0);
+        }
+        if !matches!(self.wits.musing, Musing::Looking { .. }) && self.feels_like_tapping(senses) {
+            return;
         }
         let in_the_way = self.staying <= 0.0 && self.over_buttons(self.body.pos);
         match &mut self.wits.musing {
@@ -956,7 +1046,7 @@ impl Mind {
             Deed::CleanUp => {}
             Deed::Check { to, topic } => self.start_whim(Act::Check { to, topic }),
             // Decided elsewhere.
-            Deed::Weave { .. } => {}
+            Deed::Weave { .. } | Deed::Tap { .. } => {}
             Deed::Hang { window, along, length, .. } => {
                 self.wits.since_trip = 0.0;
                 let secs = self.rng.range(6.0, 11.0);
@@ -971,7 +1061,7 @@ impl Mind {
     /// Where a deed would put it.
     fn bound_for(&self, deed: &Deed) -> V {
         match deed {
-            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } => *to,
+            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } | Deed::Tap { to, .. } => *to,
             Deed::CleanUp => self.web.as_ref().map_or(self.body.pos, |w| w.hub),
             _ => self.body.pos,
         }
@@ -981,6 +1071,9 @@ impl Mind {
     fn describe(&self, deed: &Deed, sight: Sight, senses: Senses) -> Input {
         if let Deed::Weave { to, plan } = deed {
             return self.describe_web(*to, plan, senses);
+        }
+        if let Deed::Tap { to, word } = deed {
+            return self.describe_tap(*to, word, senses);
         }
         let (s, w, scene) = (self.body.s, &self.wits, &self.wits.scene);
         let (here, pointer) = (self.body.pos, senses.pointer);
@@ -1115,6 +1208,32 @@ impl Mind {
         p.put(turn.sin());
         p.put(turn.cos());
         p.one_of(mix(scene.app, 400) as usize % TELL_APPS, TELL_APPS);
+        debug_assert_eq!(p.n, TAP_INPUT);
+        p.x
+    }
+    /// And for pointing out a word. Whether that is of any use to them is what matters.
+    fn describe_tap(&self, to: V, word: &Rect, senses: Senses) -> Input {
+        let (s, w, scene) = (self.body.s, &self.wits, &self.wits.scene);
+        let near = |p: Option<V>, at: V, reach: f32| p.map_or(0.0, |p| (-p.dist(at) / (reach * s)).exp());
+        let turn = scene.hour / 24.0 * std::f32::consts::TAU;
+        let mut p = Pen { x: [0; INPUTS], n: TAP_INPUT };
+        p.yes(true);
+        p.put(w.brain.as_ref().map_or(0.0, |b| b.words.lately));
+        p.put(log(w.proofs.left_over() as f32, 12.0));
+        p.put(log(w.since_key, WORD_SECS[1]));
+        p.put(near(scene.caret, (word.min + word.max) * 0.5, 240.0));
+        p.put(near(scene.caret, to, 60.0));
+        p.put(near(Some(senses.pointer), to, 60.0));
+        p.put(log(w.pointer_speed, 1500.0));
+        p.put(log(self.body.pos.dist(to) / s, 1500.0));
+        // A line for a message, or a whole page.
+        p.put(scene.field.map_or(0.0, |f| (f.max.y - f.min.y) / (700.0 * s)).min(1.0));
+        p.yes(self.windows.iter().find(|w| !w.covered).is_some_and(|w| w.filled));
+        p.put((-w.since_moved / 300.0).exp());
+        p.put(turn.sin());
+        p.put(turn.cos());
+        p.yes(scene.weekend);
+        p.one_of(mix(scene.app, 500) as usize % TAP_APPS, TAP_APPS);
         debug_assert_eq!(p.n, INPUTS);
         p.x
     }
@@ -1692,6 +1811,153 @@ mod tests {
         m.staying = 5.0;
         assert_eq!(m.beside(far.pointer), m.body.pos);
     }
+    /// Someone writing in a box, with these words wrong.
+    fn writer(words: &[Rect]) -> Mind {
+        let mut m = thinker();
+        m.wits.scene.app = 3;
+        m.wits.scene.field = Some(Rect { min: v(300.0, 300.0), max: v(1500.0, 800.0) });
+        m.wits.scene.caret = words.last().map(|w| v(w.max.x + 60.0, w.max.y - 11.0));
+        m.person_typed();
+        run_writer(&mut m, words, 0.1);
+        m
+    }
+    /// The same for so many seconds, with whoever can look at the screen saying what is there.
+    fn run_writer(m: &mut Mind, words: &[Rect], secs: f32) {
+        for _ in 0..(secs * 60.0) as i32 {
+            if m.wants_to_look_over() {
+                m.looked_over(Some(Proof { words: words.to_vec(), total: words.len(), length: 60, whole: true }));
+            }
+            m.tick(1.0 / 60.0, senses(v(1800.0, 100.0)));
+        }
+    }
+    fn word(x: f32, y: f32, long: f32) -> Rect {
+        Rect { min: v(x, y), max: v(x + long, y + 22.0) }
+    }
+    /// Runs until it has tapped on something, and gives that.
+    fn until_tapped(m: &mut Mind, words: &[Rect], secs: f32) -> Option<Rect> {
+        (0..(secs * 60.0) as i32).find_map(|_| {
+            run_writer(m, words, 1.0 / 59.0);
+            m.pointing_out()
+        })
+    }
+    /// One that has made up its mind about this.
+    fn keen(m: &mut Mind, on: bool) {
+        for i in 0..40 {
+            let to = v(500.0 + i as f32, 500.0);
+            let x = m.describe(&Deed::Tap { to, word: word(400.0, 400.0, 60.0) }, Sight::default(), senses(v(1800.0, 100.0)));
+            let (brain, rng) = (m.wits.brain.as_mut().unwrap(), &mut m.rng);
+            brain.begin(x);
+            brain.points_out(rng);
+            brain.word_fared(if on { Outcome::Fixed } else { Outcome::Left }, rng);
+            brain.close_the_day(rng);
+            while brain.learn(rng) {}
+        }
+    }
+
+    #[test]
+    fn it_points_out_a_misspelled_word_once_they_pause() {
+        let words = [word(700.0, 400.0, 64.0), word(900.0, 400.0, 85.0)];
+        let mut m = writer(&words);
+        keen(&mut m, true);
+        for _ in 0..40 {
+            m.person_typed();
+            run_writer(&mut m, &words, 0.2);
+            assert_ne!(m.doing(), "tap", "not in the middle of a sentence");
+        }
+        let first = until_tapped(&mut m, &words, 20.0).expect("it says nothing");
+        let (at, s) = (m.body.pos, m.body.s);
+        for w in &words {
+            assert!(!grown(w, 18.0 * s).contains(at) && (at.y - w.min.y - 11.0).abs() > 40.0 * s, "stands on the line: {at:?} {w:?}");
+        }
+        assert!(m.wits.scene.caret.unwrap().dist(at) > 40.0 * s, "stands in their way");
+        assert!(at.dist((first.min + first.max) * 0.5) < 100.0 * s, "it cannot reach it from there");
+        // They put it right, and it goes on to the other one, and is glad when that was all.
+        let rest: Vec<Rect> = words.iter().filter(|w| **w != first).copied().collect();
+        run_writer(&mut m, &words, 4.0);
+        assert!(!m.wits.scene.field.unwrap().contains(m.body.pos), "it stays in the text: {:?}", m.body.pos);
+        m.person_clicked(v(720.0, 410.0));
+        run_writer(&mut m, &rest, 2.6);
+        assert_eq!(m.wits.brain.as_ref().unwrap().words.fixed, 41);
+        assert_eq!(until_tapped(&mut m, &rest, 20.0), Some(rest[0]));
+        run_writer(&mut m, &rest, 3.0);
+        m.person_typed();
+        let mut cheered = false;
+        for _ in 0..200 {
+            run_writer(&mut m, &[], 1.0 / 59.0);
+            cheered |= m.doing() == "hop" && m.effects.iter().any(|e| matches!(e.fx, Fx::Confetti { .. }));
+        }
+        assert!(cheered && m.wits.brain.as_ref().unwrap().words.fixed == 42);
+    }
+    #[test]
+    fn a_name_is_pointed_out_once() {
+        let name = [word(700.0, 400.0, 64.0)];
+        let mut m = writer(&name);
+        keen(&mut m, true);
+        assert!(until_tapped(&mut m, &name, 60.0).is_some());
+        run_writer(&mut m, &name, 3.0);
+        assert!(m.doing() != "tap" && until_tapped(&mut m, &name, 45.0).is_none(), "it nags");
+        assert_eq!(m.wits.brain.as_ref().unwrap().words.left, 1);
+        // Nor in the next message.
+        m.person_typed();
+        let again = [word(400.0, 600.0, 64.5)];
+        assert!(until_tapped(&mut m, &again, 40.0).is_none());
+    }
+    #[test]
+    fn it_does_not_tap_on_what_is_no_longer_there_nor_in_a_call() {
+        let far = [word(320.0, 330.0, 64.0)];
+        let mut m = writer(&far);
+        keen(&mut m, true);
+        for _ in 0..1200 {
+            run_writer(&mut m, &far, 1.0 / 59.0);
+            if m.doing() == "tap" {
+                break;
+            }
+        }
+        assert_eq!(m.doing(), "tap");
+        // Scrolled away while it was running.
+        assert!(until_tapped(&mut m, &[], 10.0).is_none());
+        let w = m.wits.brain.as_ref().unwrap().words;
+        assert_eq!((w.fixed, w.left), (40, 0), "that says nothing about the word");
+        m.wits.scene.microphone = true;
+        m.person_typed();
+        assert!(until_tapped(&mut m, &far, 40.0).is_none());
+        // And if nobody can look it does not keep running there.
+        m.wits.scene.microphone = false;
+        let mut m = writer(&far);
+        keen(&mut m, true);
+        m.looked_over(Some(Proof { words: far.to_vec(), total: 1, length: 60, whole: true }));
+        let (mut trips, mut was) = (0, false);
+        for _ in 0..60 * 40 {
+            m.tick(1.0 / 60.0, senses(v(1800.0, 100.0)));
+            trips += (m.doing() == "tap" && !was) as u32;
+            was = m.doing() == "tap";
+            assert!(m.pointing_out().is_none());
+        }
+        assert!(trips < 2, "{trips} trips");
+    }
+    #[test]
+    fn whether_it_points_words_out_is_up_to_it() {
+        let words = [word(700.0, 400.0, 64.0)];
+        let tapped = |on: bool| (0..12).filter(|i| {
+            let mut m = writer(&words);
+            m.rng = Rng::new(100 + i);
+            keen(&mut m, on);
+            until_tapped(&mut m, &words, 12.0).is_some()
+        }).count();
+        let (liked, minded) = (tapped(true), tapped(false));
+        assert!(liked >= 10 && minded <= 3, "{liked} and {minded} of 12");
+    }
+    #[test]
+    fn pointing_out_words_has_nothing_to_do_with_anything_else() {
+        let m = writer(&[word(700.0, 400.0, 64.0)]);
+        let there = senses(v(200.0, 200.0));
+        for deed in [Deed::Stay, Deed::Wave, Deed::Go { to: v(50.0, 50.0), pace: Pace::Dash }] {
+            assert!(m.describe(&deed, Sight::default(), there)[TAP_INPUT..].iter().all(|x| *x == 0));
+        }
+        let x = m.describe(&Deed::Tap { to: v(650.0, 470.0), word: word(700.0, 400.0, 64.0) }, Sight::default(), there);
+        assert!(x[..TAP_INPUT].iter().all(|x| *x == 0) && x[TAP_INPUT] == 127);
+    }
+
     #[test]
     fn telling_has_nothing_to_do_with_anything_else() {
         let mut m = thinker();

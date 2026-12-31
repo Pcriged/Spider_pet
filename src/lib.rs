@@ -19,6 +19,7 @@ pub mod popups;
 pub mod profiles;
 pub mod reminders;
 pub mod scenery;
+pub mod spelling;
 pub mod style;
 pub mod touch;
 pub mod vec2;

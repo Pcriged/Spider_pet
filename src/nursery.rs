@@ -5,6 +5,7 @@
 use crate::brain::{Brain, MOVED, PETTED, SENT_AWAY};
 use crate::mind::{Mind, Rect, Senses};
 use crate::scenery::Window;
+use crate::spelling::{Proof, COUNTED};
 use crate::vec2::{v, Rng, V};
 use crate::vitals::{Topic, Vitals, TOPICS};
 use crate::wits::{Kind, Sight};
@@ -39,6 +40,8 @@ pub struct Temper {
     /// How welcome it is to be told each of these about the PC, 1 being ordinary. Below 0 they would
     /// rather not hear of it, and move whoever tells them.
     pub cares: [f32; TOPICS.len()],
+    /// How often they put a word right that is pointed out to them, in either program they write in.
+    pub spells: [f32; 2],
 }
 /// Things worth looking at, by what `Mind::doing` calls them.
 const TRICKS: [&str; 5] = ["wave", "hop", "stalk", "climb", "hang"];
@@ -54,17 +57,18 @@ impl Temper {
         // have to be more who would rather keep them.
         let temper = Temper { patience: rng.range(1.5, 5.0), fondness: rng.range(-4.0, 3.0).exp(), wants_room: rng.range(0.0, 0.12), guards_corner: 0.0, likes_edges: rng.range(1.0, 2.0), likes_tidy: rng.range(-0.45, 0.2),
             // No two are alike in these, so it has to go by what happened lately.
-            bored: rng.range(0.0, 1.5), tastes: std::array::from_fn(|_| rng.range(-1.2, 1.2).exp()), off_limits: (rng.unit() < 0.4).then(|| v(rng.range(SCREEN.min.x, SCREEN.max.x), rng.range(SCREEN.min.y, SCREEN.max.y))), absent: rng.range(5.0, 6.8).exp(), cares: [1.0; TOPICS.len()] };
+            bored: rng.range(0.0, 1.5), tastes: std::array::from_fn(|_| rng.range(-1.2, 1.2).exp()), off_limits: (rng.unit() < 0.4).then(|| v(rng.range(SCREEN.min.x, SCREEN.max.x), rng.range(SCREEN.min.y, SCREEN.max.y))), absent: rng.range(5.0, 6.8).exp(), cares: [1.0; TOPICS.len()], spells: [0.5; 2] };
         let chatty = rng.range(-0.8, 1.4);
-        Temper { cares: std::array::from_fn(|_| chatty + rng.range(-0.8, 0.8)), ..temper }
+        // The same person may care in one program and not in another.
+        Temper { cares: std::array::from_fn(|_| chatty + rng.range(-0.8, 0.8)), spells: std::array::from_fn(|_| rng.range(0.0, 1.35).clamp(0.05, 0.95)), ..temper }
     }
     /// Keeps it around but hardly ever pets it.
     pub fn aloof() -> Self {
-        Temper { patience: 2.5, fondness: 0.02, wants_room: 0.05, guards_corner: 0.0, likes_edges: 1.0, likes_tidy: 0.0, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()] }
+        Temper { patience: 2.5, fondness: 0.02, wants_room: 0.05, guards_corner: 0.0, likes_edges: 1.0, likes_tidy: 0.0, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()], spells: [0.5; 2] }
     }
     /// Cannot stand cobwebs.
     pub fn tidy() -> Self {
-        Temper { patience: 3.0, fondness: 0.3, wants_room: 0.03, guards_corner: 0.0, likes_edges: 1.5, likes_tidy: 1.0, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()] }
+        Temper { patience: 3.0, fondness: 0.3, wants_room: 0.03, guards_corner: 0.0, likes_edges: 1.5, likes_tidy: 1.0, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()], spells: [0.5; 2] }
     }
     /// Likes the webs where they are.
     pub fn keeper() -> Self {
@@ -73,12 +77,12 @@ impl Temper {
     /// Nobody the instincts were raised on is like this: the corner where a spider feels safest is
     /// the one place they need, and they adore it on top of windows.
     pub fn particular() -> Self {
-        Temper { patience: 2.5, fondness: 0.8, wants_room: 0.0, guards_corner: 1.0, likes_edges: 6.0, likes_tidy: 0.3, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()] }
+        Temper { patience: 2.5, fondness: 0.8, wants_room: 0.0, guards_corner: 1.0, likes_edges: 6.0, likes_tidy: 0.3, bored: 0.0, tastes: TASTES, off_limits: None, absent: 180.0, cares: [1.0; TOPICS.len()], spells: [0.5; 2] }
     }
     /// Loves to see it dangle, cares little for the rest, tires of anything quickly and wants one
     /// place kept clear.
     pub fn fickle() -> Self {
-        Temper { patience: 2.5, fondness: 0.8, wants_room: 0.03, guards_corner: 0.0, likes_edges: 1.5, likes_tidy: 0.0, bored: 1.5, tastes: [0.4, 0.4, 0.4, 0.4, 3.0], off_limits: Some(v(500.0, 800.0)), absent: 180.0, cares: [1.0; TOPICS.len()] }
+        Temper { patience: 2.5, fondness: 0.8, wants_room: 0.03, guards_corner: 0.0, likes_edges: 1.5, likes_tidy: 0.0, bored: 1.5, tastes: [0.4, 0.4, 0.4, 0.4, 3.0], off_limits: Some(v(500.0, 800.0)), absent: 180.0, cares: [1.0; TOPICS.len()], spells: [0.5; 2] }
     }
 }
 
@@ -97,6 +101,9 @@ pub struct Days {
     pub fates: [u32; 3],
     /// How often it told them each thing about the PC.
     pub told: [u32; TOPICS.len()],
+    /// Misspelled words it pointed out, and how many of them were put right.
+    pub tapped: u32,
+    pub fixed: u32,
 }
 impl std::ops::AddAssign for Days {
     fn add_assign(&mut self, o: Days) {
@@ -107,6 +114,8 @@ impl std::ops::AddAssign for Days {
         self.webs += o.webs;
         self.cleaned += o.cleaned;
         self.earned += o.earned;
+        self.tapped += o.tapped;
+        self.fixed += o.fixed;
         (0..3).for_each(|i| self.fates[i] += o.fates[i]);
         (0..TOPICS.len()).for_each(|i| self.told[i] += o.told[i]);
     }
@@ -174,6 +183,16 @@ pub struct Person {
     /// How often they have heard about each of these lately, and what they are being told.
     heard: [f32; TOPICS.len()],
     hearing: Option<Topic>,
+    /// Words they got wrong and have not put right, letters written so far, and slips of the finger of
+    /// their own, again so that all else goes as it would without.
+    typos: Vec<Rect>,
+    /// Whether their programs show them any squiggles.
+    pub squiggles: bool,
+    letters: usize,
+    slips: Rng,
+    shown: Option<Rect>,
+    /// A word they are about to put right, and when.
+    mending: Option<(f32, Rect)>,
     reckoning: u32,
 }
 
@@ -211,6 +230,12 @@ impl Person {
             luck: Rng::new(seed.wrapping_mul(40_503) ^ 0x7e11),
             heard: [0.0; TOPICS.len()],
             hearing: None,
+            typos: vec![],
+            squiggles: true,
+            letters: 0,
+            slips: Rng::new(seed.wrapping_mul(69_069) ^ 0x3c5d),
+            shown: None,
+            mending: None,
             reckoning: 0,
         };
         let luck = &mut p.luck;
@@ -253,11 +278,21 @@ impl Person {
         let id = (self.clock * 30.0) as isize + 10;
         self.windows.insert(0, Window { id, frame, filled, covered: false, buttons: v(140.0, 32.0) * SCALE });
         self.caret = None;
+        self.send();
+    }
+    /// Gone, as it is.
+    fn send(&mut self) {
+        self.typos.clear();
+        self.letters = 0;
+        self.mending = None;
     }
     fn next(&mut self) -> bool {
         let new_app = self.rng.unit() < 0.3;
         if new_app {
             self.switch();
+        }
+        if self.doing == Doing::Typing && self.slips.unit() < 0.5 {
+            self.send();
         }
         let writes = self.app % 4 < 2;
         let roll = self.rng.unit();
@@ -416,6 +451,8 @@ impl Person {
             }
         }
 
+        self.proofread(m, days, away);
+
         // What the app would tell it.
         m.windows.clone_from(&self.windows);
         self.run_pc();
@@ -435,6 +472,41 @@ impl Person {
         m.tick(DT, Senses { pointer: self.pointer, human: true, untouched: self.since_input, away: self.since_input, fullscreen: false, ledge });
         if m.just_petted() {
             days.petted += 1;
+        }
+    }
+
+    /// Puts words right, some of their own accord and more of those they are shown.
+    fn proofread(&mut self, m: &mut Mind, days: &mut Days, away: bool) {
+        let care = self.temper.spells.get(self.app as usize % 4).copied().unwrap_or(0.0);
+        let shown = m.pointing_out().filter(|_| !away);
+        if std::mem::replace(&mut self.shown, shown).is_none() {
+            if let Some(word) = shown {
+                days.tapped += 1;
+                if self.slips.unit() < care {
+                    self.mending = Some((self.slips.range(1.5, 12.0), word));
+                } else {
+                    // Whoever does not care does not like to be told either.
+                    self.irritation += self.temper.patience * 0.3 * (1.0 - care);
+                }
+            }
+        }
+        if self.mending.is_none() && !away && self.slips.unit() < care * DT / 90.0 {
+            self.mending = self.typos.first().map(|w| (0.0, *w));
+        }
+        if let Some((secs, word)) = &mut self.mending {
+            *secs -= DT;
+            if *secs <= 0.0 {
+                let word = *word;
+                let before = self.typos.len();
+                self.typos.retain(|w| *w != word);
+                days.fixed += (before - self.typos.len()) as u32;
+                self.mending = None;
+                self.since_input = 0.0;
+                m.person_clicked((word.min + word.max) * 0.5);
+            }
+        }
+        if m.wants_to_look_over() {
+            m.looked_over(self.caret.filter(|_| self.squiggles).map(|_| Proof { words: self.typos.clone(), total: self.typos.len(), length: self.letters.min(COUNTED), whole: true }));
         }
     }
 
@@ -469,6 +541,11 @@ impl Person {
                     m.person_typed();
                     if let (Some(c), Some(f)) = (&mut self.caret, self.field) {
                         c.x += 9.0;
+                        self.letters += 1;
+                        if self.slips.unit() < 1.0 / 80.0 && self.typos.len() < 12 {
+                            let long = self.slips.range(35.0, 120.0);
+                            self.typos.push(Rect { min: v((c.x - long).max(f.min.x), c.y - 11.0), max: v(c.x, c.y + 11.0) });
+                        }
                         if c.x > f.max.x - 10.0 {
                             *c = v(f.min.x + 10.0, (c.y + 24.0).min(f.max.y - 8.0));
                         }

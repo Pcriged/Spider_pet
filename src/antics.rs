@@ -106,6 +106,109 @@ impl Mind {
         topic.is_some()
     }
 
+    /// Where to stand to tap on a word: not on that line, clear of the text cursor and the hand, and if
+    /// possible of where a menu with better spellings would open. That leaves below and to the left, or
+    /// above.
+    pub(crate) fn beside_word(&self, word: Rect, pointer: V) -> V {
+        let s = self.body.s;
+        let (mid, gap, out) = ((word.min + word.max) * 0.5, 44.0 * s, 12.0 * s);
+        let screen = self.screen_at(mid);
+        let xs = [word.min.x - out, mid.x, word.max.x + out];
+        let spots = [word.max.y + gap, word.min.y - gap].into_iter().flat_map(|y| xs.map(|x| v(x, y))).chain([v(word.min.x - gap, mid.y), v(word.max.x + gap, mid.y)]);
+        let menu = Rect { min: v(word.min.x, word.max.y), max: v(word.max.x + 220.0 * s, word.max.y + 300.0 * s) };
+        let cost = |at: V| {
+            let on = |p: V| (1.6 - p.dist(at) / (34.0 * s)).clamp(0.0, 1.0);
+            let words = self.wits.proofs.words().iter().filter(|w| **w != word).map(|w| on(v(at.x.clamp(w.min.x, w.max.x), at.y.clamp(w.min.y, w.max.y)))).fold(0.0, f32::max);
+            let no_go = screen.clamp(at, 30.0 * s) != at || self.over_buttons(at);
+            let on_line = at.y > word.min.y && at.y < word.max.y;
+            let in_text = self.wits.scene.field.is_some_and(|f| f.contains(at));
+            1.5 * on_line as u8 as f32 + 0.1 * in_text as u8 as f32 + 3.0 * self.wits.scene.caret.map_or(0.0, on) + 2.0 * on(pointer) + words + 0.5 * menu.contains(at) as u8 as f32 + 9.0 * no_go as u8 as f32 + 0.0004 * at.dist(self.body.pos) / s
+        };
+        spots.min_by(|a, b| cost(*a).total_cmp(&cost(*b))).map_or(mid, |at| screen.clamp(at, 30.0 * s))
+    }
+    /// The nearest place from which it is in nobody's way when they go on writing: out of the box if there
+    /// is any room beside it, and well away from the text cursor.
+    fn out_of_the_text(&self, pointer: V) -> V {
+        let (here, s) = (self.body.pos, self.body.s);
+        let screen = self.screen_at(here);
+        let (field, caret) = (self.wits.scene.field, self.wits.scene.caret);
+        let beside = field.into_iter().flat_map(|f| [v(f.min.x - 40.0 * s, here.y), v(f.max.x + 40.0 * s, here.y), v(here.x, f.min.y - 40.0 * s), v(here.x, f.max.y + 40.0 * s)]);
+        let around = (0..8).map(|i| here + V::from_angle(i as f32 * std::f32::consts::FRAC_PI_4) * (260.0 * s));
+        let cost = |at: V| {
+            let near = |p: V, reach: f32| (-p.dist(at) / (reach * s)).exp();
+            let in_text = field.is_some_and(|f| at.x > f.min.x - 24.0 * s && at.x < f.max.x + 24.0 * s && at.y > f.min.y - 24.0 * s && at.y < f.max.y + 24.0 * s);
+            let no_go = screen.clamp(at, 34.0 * s) != at || self.over_buttons(at);
+            2.0 * caret.map_or(0.0, |c| near(c, 130.0)) + near(pointer, 60.0) + 0.7 * in_text as u8 as f32 + 0.0007 * at.dist(here) / s + 9.0 * no_go as u8 as f32
+        };
+        [here].into_iter().chain(beside).chain(around).min_by(|a, b| cost(*a).total_cmp(&cost(*b))).unwrap_or(here)
+    }
+    /// Runs over and gives it three little taps, if it is still there and nobody is writing again, and
+    /// clears off.
+    pub(crate) fn tap_word(&mut self, word: Rect, to: V, dt: f32, pointer: V) {
+        if self.beats == 0 {
+            if self.wits.busy_writing() {
+                return self.finish();
+            }
+            if !self.travel_to(to, dt) {
+                return;
+            }
+            self.wits.proofs.look_again();
+            (self.beats, self.clock) = (1, 0.0);
+        }
+        self.body.vel = V::default();
+        let s = self.body.s;
+        let inside = |x: f32, lo: f32, hi: f32| x.clamp((lo + 3.0).min(hi), (hi - 3.0).max(lo + 3.0).min(hi));
+        let at = v(inside(self.body.pos.x, word.min.x, word.max.x), inside(self.body.pos.y, word.min.y, word.max.y));
+        let facing = self.beats > 4 || self.body.turn_to((at - self.body.pos).angle(), 14.0, dt);
+        match self.beats {
+            1 => match self.wits.proofs.seen_again(&word) {
+                Some(true) if facing => {
+                    self.wits.proofs.tapped();
+                    (self.beats, self.clock) = (2, 0.0);
+                }
+                Some(true) => {}
+                // Gone, moved, or nobody to say so.
+                Some(false) => self.finish(),
+                None if self.clock > 0.8 => self.finish(),
+                None => {}
+            },
+            2..=4 => {
+                const TAP: f32 = 0.2;
+                let hand = self.hand_for(at);
+                self.body.legs[hand].hand = Some(if self.clock > TAP * 0.55 { at } else { self.wound_up(hand, at) });
+                if self.clock > TAP {
+                    self.emit(Fx::Squiggle { at: at + v(0.0, 2.0 * s) }, 0.8);
+                    self.clock = 0.0;
+                    self.beats += 1;
+                }
+            }
+            _ => {
+                // Well?
+                self.body.free_hands();
+                self.body.turn_to((pointer - self.body.pos).angle(), 6.0, dt);
+                if self.clock > 1.2 || self.wits.busy_writing() {
+                    let to = self.out_of_the_text(pointer);
+                    self.finish();
+                    if to != self.body.pos {
+                        self.start_whim(Act::Wander { to, pace: Pace::Dash });
+                    }
+                }
+            }
+        }
+    }
+    /// The misspelled word it is tapping on right now.
+    pub(crate) fn pointing_out(&self) -> Option<Rect> {
+        if let (Some(Act::Tap { word, .. }), 2..) = (&self.now, self.beats) { Some(*word) } else { None }
+    }
+    /// All spelled right.
+    pub(crate) fn cheer(&mut self) {
+        for i in 0..8u8 {
+            let fling = V::from_angle(self.rng.range(-2.5, -0.6)) * (self.rng.range(35.0, 75.0) * self.body.s);
+            self.emit(Fx::Confetti { at: self.body.pos, fling, hue: i }, 1.1);
+        }
+        self.start_whim(Act::Hop);
+    }
+
     /// Comes in on a thread, down to its own spot.
     pub fn arrive(&mut self) {
         let to = self.home();

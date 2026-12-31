@@ -1,13 +1,15 @@
 //! Looks at the screen for the spider: what sort of thing is at a spot, and where typing goes.
 //! It asks the same interface that screen readers use, and only for kinds, places and which one
-//! has the keyboard. Names and contents of things are never asked for, with one exception: which app
-//! a notification pop-up comes from, which is written apart from what it says.
+//! has the keyboard, and in the box being written in for the places of the squiggles under misspelled
+//! words. Names and contents of things are never asked for, with one exception: which app a
+//! notification pop-up comes from, which is written apart from what it says.
 //!
 //! Every answer comes from the program being looked at, so this happens on a thread of its own,
 //! seldom, and with a limit on how long it may take. A browser that has been asked once keeps the
 //! answers ready from then on, which costs it a little; `look` in spider.json turns all of it off.
 use crate::windows_app::program_of;
 use spider_core::mind::Rect;
+use spider_core::spelling::{Proof, COUNTED};
 use spider_core::vec2::{v, V};
 use spider_core::wits::{Kind, Sight};
 use std::ffi::c_void;
@@ -18,9 +20,11 @@ use windows_sys::core::{BSTR, GUID};
 use windows_sys::w;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY};
+use windows_sys::Win32::System::Ole::SafeArrayDestroy;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+use windows_sys::Win32::System::Variant::VariantClear;
 use windows_sys::Win32::UI::Accessibility::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,6 +34,8 @@ pub enum Ask {
     /// Where does typing go? The box is only looked up again when asked to, and without `closely`
     /// no other program is bothered with the question.
     Focus { box_too: bool, closely: bool },
+    /// Where are misspelled words in the box that is being written in?
+    Proofread,
     /// Whose notification is in this pop-up window?
     PopUp(isize),
 }
@@ -37,11 +43,16 @@ pub enum Answer {
     Sights { ticket: u32, sights: Vec<Sight>, millis: f32 },
     Focus { caret: Option<V>, field: Option<Option<Rect>> },
     Devices { microphone: bool, camera: bool },
+    /// None if that program does not say, or there is no such box.
+    Proof { proof: Option<Proof>, millis: f32 },
     /// Nothing is `shown` in between two of them.
     PopUp { shown: bool, from: Option<String>, close: Option<Rect> },
 }
 
 const LOOK_LIMIT: Duration = Duration::from_millis(200);
+/// The same for going through a text, and how many pieces of it.
+const PROOF_LIMIT: Duration = Duration::from_millis(60);
+const PIECES: usize = 150;
 /// Longest any single program may take to answer.
 const ANSWER_LIMIT_MS: u32 = 150;
 const DEVICES_EVERY: Duration = Duration::from_secs(10);
@@ -71,6 +82,11 @@ pub fn start() -> (Sender<Ask>, Receiver<Answer>) {
                     Some(Answer::Sights { ticket, sights, millis: began.elapsed().as_secs_f32() * 1000.0 })
                 }
                 Some(Ask::Focus { box_too, closely }) => Some(Answer::Focus { caret: caret(closely), field: box_too.then(|| eyes.as_ref().and_then(|e| e.focused_field())) }),
+                Some(Ask::Proofread) => {
+                    let began = Instant::now();
+                    let proof = eyes.as_ref().and_then(|e| e.proofread());
+                    Some(Answer::Proof { proof, millis: began.elapsed().as_secs_f32() * 1000.0 })
+                }
                 Some(Ask::PopUp(window)) => eyes.as_ref().and_then(|e| e.pop_up(window as HWND)),
                 None => None,
             };
@@ -119,11 +135,15 @@ struct Variant {
 const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
 const VT_BOOL: u16 = 11;
+const VT_UNKNOWN: u16 = 13;
+const VT_NUMBERS: u16 = 0x2003;
+const NOTHING: Variant = Variant { kind: 0, pad: [0; 3], value: [0; 2] };
 
 const UIA: GUID = GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
 const UIA8: GUID = GUID::from_u128(0xe22ad333_b25f_460c_83d0_0581107395c9);
 const IID_UIA: GUID = GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
 const IID_UIA2: GUID = GUID::from_u128(0x34723aff_0c9d_49d0_9896_7ab52df8cd8a);
+const IID_TEXT: GUID = GUID::from_u128(0x32eba289_3583_42c9_9c59_3b6d9a1e9b6a);
 const IID_ACCESSIBLE: GUID = GUID::from_u128(0x618736e0_3c3d_11cf_810c_00aa00389b71);
 
 struct Eyes {
@@ -132,12 +152,15 @@ struct Eyes {
     /// What finds the sender of a pop-up, and its close button.
     sender: Option<Com>,
     close: Option<Com>,
+    /// What stands for "partly" when asked about a stretch of text.
+    partly: Option<Com>,
 }
 struct Thing {
     kind: Kind,
     focused: bool,
     frame: Rect,
     ours: bool,
+    password: bool,
 }
 
 impl Eyes {
@@ -160,7 +183,7 @@ impl Eyes {
         let mut p = null_mut();
         let result = uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(20)(uia.raw(), &mut p);
         let wanted = Com::owned(result, p)?;
-        for property in [UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_ProcessIdPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_ValueIsReadOnlyPropertyId] {
+        for property in [UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_ProcessIdPropertyId, UIA_IsValuePatternAvailablePropertyId, UIA_ValueIsReadOnlyPropertyId, UIA_IsPasswordPropertyId] {
             wanted.method::<unsafe extern "system" fn(*mut c_void, i32) -> i32>(3)(wanted.raw(), property);
         }
         let part_called = |id: *const u16| {
@@ -172,7 +195,10 @@ impl Eyes {
             Com::owned(result, p)
         };
         let (sender, close) = (part_called(w!("SenderName")), part_called(w!("DismissButton")));
-        Some(Eyes { uia, wanted, sender, close })
+        let mut p = null_mut();
+        let result = uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(55)(uia.raw(), &mut p);
+        let partly = Com::owned(result, p);
+        Some(Eyes { uia, wanted, sender, close, partly })
     }
 
     /// None if it could not be told.
@@ -212,17 +238,163 @@ impl Eyes {
         let thing = beside.iter().take(if radius > 0.0 { 3 } else { 1 }).find_map(|dx| self.at(p + v(*dx, 0.0)).filter(|t| !t.ours));
         thing.map_or(Sight::default(), |t| Sight { kind: t.kind, focused: t.focused })
     }
-    unsafe fn focused_field(&self) -> Option<Rect> {
+    unsafe fn focused(&self) -> Option<(Com, Thing)> {
         let mut found = null_mut();
         let result = self.uia.method::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32>(12)(self.uia.raw(), self.wanted.raw(), &mut found);
-        let thing = Com::owned(result, found).map(|t| describe(&t))?;
-        (thing.kind == Kind::Field && thing.frame.max.x > thing.frame.min.x && thing.frame.max.y > thing.frame.min.y).then_some(thing.frame)
+        let it = Com::owned(result, found)?;
+        let thing = describe(&it);
+        (thing.kind == Kind::Field && thing.frame.max.x > thing.frame.min.x && thing.frame.max.y > thing.frame.min.y).then_some((it, thing))
+    }
+    unsafe fn focused_field(&self) -> Option<Rect> {
+        self.focused().map(|f| f.1.frame)
+    }
+    /// The program marks misspelled words for screen readers. This asks where those marks are and,
+    /// roughly, whether there is more than a word or two at all, but not for any text.
+    unsafe fn proofread(&self) -> Option<Proof> {
+        let (it, thing) = self.focused()?;
+        if thing.password || thing.ours {
+            return None;
+        }
+        type As = unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32;
+        type Give = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+        let mut p = null_mut();
+        let result = it.method::<As>(14)(it.raw(), UIA_TextPatternId, &IID_TEXT, &mut p);
+        let text = Com::owned(result, p)?;
+        let mut p = null_mut();
+        let result = text.method::<Give>(7)(text.raw(), &mut p);
+        let all = Text(Com::owned(result, p)?);
+
+        let search = || Search { partly: self.partly.as_ref().map_or(null_mut(), |p| p.raw()), pieces: PIECES, began: Instant::now(), marks: vec![] };
+        let mut found = search();
+        let mut proof = Proof { length: all.length(), ..Proof::default() };
+        proof.whole = all.walk(&all.start()?, TextUnit_Format, &mut found);
+        if !proof.whole {
+            // Too long to go through all of it, so around the text cursor, where they are at work.
+            let mut p = null_mut();
+            let result = text.method::<Give>(5)(text.raw(), &mut p);
+            let caret = Com::owned(result, p).and_then(|list| {
+                let mut p = null_mut();
+                let result = list.method::<unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32>(4)(list.raw(), 0, &mut p);
+                Com::owned(result, p).map(Text)
+            });
+            if let Some(from) = caret {
+                found = search();
+                from.stretch(START, TextUnit_Format, -(PIECES as i32) / 4);
+                all.walk(&from, TextUnit_Format, &mut found);
+            }
+        }
+        proof.total = found.marks.len();
+        let f = &thing.frame;
+        proof.words = found.marks.into_iter().flatten().filter(|r| r.min.x > f.min.x - 4.0 && r.max.x < f.max.x + 4.0 && r.min.y > f.min.y - 4.0 && r.max.y < f.max.y + 4.0).collect();
+        Some(proof)
+    }
+}
+
+const START: i32 = TextPatternRangeEndpoint_Start;
+const END: i32 = TextPatternRangeEndpoint_End;
+/// Going through a text, but not forever.
+struct Search {
+    partly: *mut c_void,
+    pieces: usize,
+    began: Instant,
+    /// Where the misspelled ones are, as far as they can be seen.
+    marks: Vec<Option<Rect>>,
+}
+/// A stretch of text in another program.
+struct Text(Com);
+impl Text {
+    unsafe fn copy(&self) -> Option<Text> {
+        let mut p = null_mut();
+        let result = self.0.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(3)(self.0.raw(), &mut p);
+        Com::owned(result, p).map(Text)
+    }
+    /// Nothing at all, where this begins.
+    unsafe fn start(&self) -> Option<Text> {
+        let new = self.copy()?;
+        new.0.method::<unsafe extern "system" fn(*mut c_void, i32, *mut c_void, i32) -> i32>(15)(new.0.raw(), END, self.0.raw(), START);
+        Some(new)
+    }
+    /// Moves one end of it by so many; how many it was.
+    unsafe fn stretch(&self, end: i32, unit: i32, by: i32) -> i32 {
+        let mut moved = 0;
+        self.0.method::<unsafe extern "system" fn(*mut c_void, i32, i32, i32, *mut i32) -> i32>(14)(self.0.raw(), end, unit, by, &mut moved);
+        moved
+    }
+    /// How far this end is past the end of the other, 0 or less if it is not. Also if there is no telling,
+    /// since there are other limits.
+    unsafe fn past(&self, end: i32, other: &Text) -> i32 {
+        let mut by = 0;
+        self.0.method::<unsafe extern "system" fn(*mut c_void, i32, *mut c_void, i32, *mut i32) -> i32>(5)(self.0.raw(), end, other.0.raw(), END, &mut by);
+        by
+    }
+    /// Letters in it, a few less perhaps, and no more than `COUNTED`.
+    unsafe fn length(&self) -> usize {
+        const STEP: usize = 6;
+        let Some(part) = self.start() else { return 0 };
+        (0..COUNTED / STEP).take_while(|_| part.stretch(END, TextUnit_Character, STEP as i32) == STEP as i32 && part.past(END, self) <= 0).count() * STEP
+    }
+    /// Goes through this piece by piece, starting `from` there. True if it got to the end.
+    unsafe fn walk(&self, from: &Text, unit: i32, search: &mut Search) -> bool {
+        let Some(at) = from.start() else { return false };
+        at.0.method::<unsafe extern "system" fn(*mut c_void, i32) -> i32>(6)(at.0.raw(), unit);
+        loop {
+            if search.pieces == 0 || search.began.elapsed() > PROOF_LIMIT {
+                return false;
+            }
+            search.pieces -= 1;
+            match at.misspelled(search.partly) {
+                Some(true) => search.marks.push(at.place()),
+                Some(false) => {}
+                // Partly. Some programs mark words within a piece.
+                None if unit != TextUnit_Word => _ = at.walk(&at, TextUnit_Word, search),
+                None => {}
+            }
+            let mut moved = 0;
+            let result = at.0.method::<unsafe extern "system" fn(*mut c_void, i32, i32, *mut i32) -> i32>(13)(at.0.raw(), unit, 1, &mut moved);
+            // It does not stop at the end of the box by itself.
+            if result < 0 || moved == 0 || at.past(START, self) >= 0 {
+                return result >= 0;
+            }
+        }
+    }
+    /// None if some of it is and some is not.
+    unsafe fn misspelled(&self, partly: *mut c_void) -> Option<bool> {
+        let mut value = NOTHING;
+        self.0.method::<unsafe extern "system" fn(*mut c_void, i32, *mut Variant) -> i32>(9)(self.0.raw(), UIA_AnnotationTypesAttributeId, &mut value);
+        let wrong = AnnotationType_SpellingError;
+        let answer = match value.kind {
+            VT_I4 => Some(value.value[0] as i32 == wrong),
+            VT_NUMBERS => Some(numbers::<i32>(value.value[0] as *const SAFEARRAY).contains(&wrong)),
+            VT_UNKNOWN if value.value[0] as usize == partly as usize => None,
+            _ => Some(false),
+        };
+        VariantClear((&raw mut value).cast());
+        answer
+    }
+    /// Where it can be seen, or the first part of it if it goes on in the next line.
+    unsafe fn place(&self) -> Option<Rect> {
+        let mut list: *mut SAFEARRAY = null_mut();
+        let result = self.0.method::<unsafe extern "system" fn(*mut c_void, *mut *mut SAFEARRAY) -> i32>(10)(self.0.raw(), &mut list);
+        if result < 0 || list.is_null() {
+            return None;
+        }
+        // Left, top, width and height of each.
+        let place = numbers::<f64>(list).chunks_exact(4).map(|r| Rect { min: v(r[0] as f32, r[1] as f32), max: v((r[0] + r[2]) as f32, (r[1] + r[3]) as f32) }).find(|r| r.max.x > r.min.x + 2.0 && r.max.y > r.min.y + 2.0);
+        SafeArrayDestroy(list);
+        place
+    }
+}
+/// What is in such a list. It has to be one of `T`.
+unsafe fn numbers<'a, T>(list: *const SAFEARRAY) -> &'a [T] {
+    match list.as_ref() {
+        Some(l) if l.cDims == 1 && !l.pvData.is_null() && l.cbElements as usize == std::mem::size_of::<T>() => std::slice::from_raw_parts(l.pvData.cast(), l.rgsabound[0].cElements as usize),
+        _ => &[],
     }
 }
 
 unsafe fn describe(t: &Com) -> Thing {
     let property = |id: i32| {
-        let mut value = Variant { kind: 0, pad: [0; 3], value: [0; 2] };
+        let mut value = NOTHING;
         t.method::<unsafe extern "system" fn(*mut c_void, i32, *mut Variant) -> i32>(12)(t.raw(), id, &mut value);
         value
     };
@@ -253,6 +425,7 @@ unsafe fn describe(t: &Com) -> Thing {
         focused: yes(UIA_HasKeyboardFocusPropertyId),
         frame: Rect { min: v(r.left as f32, r.top as f32), max: v(r.right as f32, r.bottom as f32) },
         ours: number(UIA_ProcessIdPropertyId) == GetCurrentProcessId() as i32,
+        password: yes(UIA_IsPasswordPropertyId),
     }
 }
 

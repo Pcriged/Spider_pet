@@ -6,10 +6,11 @@ use crate::vec2::{v, V};
 use std::collections::VecDeque;
 
 /// Everything it can choose to do, by the number the diary knows it by. New ones go at the end.
-pub const NAMES: [&str; DEEDS] = ["stay", "sneak", "stroll", "dash", "wave", "hop", "stalk", "climb", "clean", "hang", "weave", "check"];
-pub const DEEDS: usize = 12;
+pub const NAMES: [&str; DEEDS] = ["stay", "sneak", "stroll", "dash", "wave", "hop", "stalk", "climb", "clean", "hang", "weave", "check", "tap"];
+pub const DEEDS: usize = 13;
 pub(crate) const WEAVE: usize = 10;
 pub(crate) const CHECK: usize = 11;
+pub(crate) const TAP: usize = 12;
 /// How many of them there were when `notes` was laid out. Those since are told of at its end, up to
 /// `LAID_OUT`; of any newer ones it only says that there was something and how it was taken.
 const FIRST: usize = 10;
@@ -113,12 +114,12 @@ impl Diary {
         }
         self.ignored = 0.0;
     }
-    /// What became of the last web it spun, which is not something the person said.
-    pub(crate) fn web_fared(&mut self, what: f32) {
-        if let Some(p) = self.past.iter_mut().find(|p| p.deed == WEAVE) {
+    /// What became of the last web it spun or word it pointed out, which is not something the person said.
+    pub(crate) fn fared(&mut self, deed: usize, what: f32) {
+        if let Some(p) = self.past.iter_mut().find(|p| p.deed == deed) {
             p.felt += what;
         }
-        self.went.iter_mut().for_each(|w| w[WEAVE] += what);
+        self.went.iter_mut().for_each(|w| w[deed] += what);
     }
     /// This is where the person liked or disliked it.
     pub(crate) fn mark(&mut self, at: V, what: f32) {
@@ -335,7 +336,7 @@ mod tests {
         assert!(notes[..48].chunks(12).all(|c| c[10] > 0.8 && c[11] == 0.0));
         assert_eq!((&notes[61..], NOTES), (&[0.0, 1.0, 0.0, 0.0][..], 65));
         assert_eq!(d.ignored(), 3, "there is nobody to respond to a web");
-        d.web_fared(0.1);
+        d.fared(WEAVE, 0.1);
         assert_eq!(d.latest().map(|p| p.felt).collect::<Vec<_>>(), [0.0, 0.1, 0.0, 0.0]);
         assert_eq!(d.ignored(), 3);
 

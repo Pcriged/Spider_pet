@@ -1,13 +1,15 @@
 //! The part that learns. A small neural network guesses how the person will take what the spider
 //! is about to do, from numbers describing the moment and the deed (`wits.rs` makes those).
 //!
-//! What teaches it is only ever the person: being petted, moved or sent away. Each such event is
+//! What teaches it is the person: being petted, moved or sent away, and more mildly what becomes of
+//! the webs it spins and of the misspelled words it points out. Each such event is
 //! credited to what the spider was doing then, and less and less to what it did before.
 //! Several networks learn side by side from different shares of the lessons. Where they have seen
 //! little they disagree, and since it follows a different one every few minutes it tries things out.
-use crate::diary::Diary;
+use crate::diary::{Diary, TAP, WEAVE};
 use crate::vec2::Rng;
-use crate::wits::{INPUTS, WEB_INPUT};
+use crate::spelling::Outcome;
+use crate::wits::{INPUTS, TAP_INPUT, WEB_INPUT};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -43,6 +45,11 @@ fn web_worth(secs: f32, broken: bool) -> f32 {
     }
 }
 
+/// What it is to it when a word it pointed out is put right, and when it is left as it is. The person
+/// did not say anything here either, but someone who takes its advice wants more of it.
+const WORD_FIXED: f32 = 0.4;
+const WORD_LEFT: f32 = -0.25;
+
 /// However much happens at once, one deed is never worth more than this either way.
 const MOST: f32 = 4.0;
 
@@ -59,8 +66,9 @@ const HOMEWORK: [f32; 2] = [1.0, 60.0];
 /// Lessons it takes to trust its own experience as much as its instincts, which is some four
 /// hours of company. Before that, a handful of chance events would only confuse it.
 const GROWN_UP: f32 = 1500.0;
-/// The same for webs, which are few, but each of them says plainly how it fared.
-const SPINNER: f32 = 6.0;
+/// The same for webs and for words it points out, which are few, but each of them says plainly how it
+/// fared.
+const FEW_WILL_DO: f32 = 6.0;
 /// How strongly it is drawn back to what it was born with, so a few odd days do not undo everything.
 const NATURE: f32 = 0.004;
 
@@ -204,6 +212,13 @@ impl Teacher {
     }
 }
 
+/// Deeds that show how they fared of their own accord, however much later that is.
+#[derive(Clone, Copy, PartialEq)]
+enum Due {
+    Web,
+    Word,
+}
+
 /// Something it did lately, whose outcome is still coming in.
 #[derive(Clone)]
 struct Recent {
@@ -213,8 +228,8 @@ struct Recent {
     felt: f32,
     /// It was told to, so it is only a lesson if the person had something to say about it.
     asked: bool,
-    /// It spun a web, and what becomes of that is still to be seen.
-    open: bool,
+    /// What becomes of it is still to be seen.
+    open: Option<Due>,
 }
 
 /// How much something it did has to do with what the person made of it `ago` seconds back.
@@ -248,6 +263,15 @@ pub struct Webs {
     pub lately: f32,
 }
 
+/// What became of the misspelled words it pointed out.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Words {
+    pub fixed: u32,
+    pub left: u32,
+    /// The last few of them, from -1 for all left to 1 for all fixed.
+    pub lately: f32,
+}
+
 #[derive(Clone)]
 pub struct Brain {
     born: Vec<Net>,
@@ -258,9 +282,10 @@ pub struct Brain {
     next: [usize; 2],
     seen: [f32; 2],
     recent: VecDeque<Recent>,
-    /// The web it spun some time ago and that is still up.
-    web: Option<Recent>,
+    /// The web it spun some time ago and that is still up, and the same for a word.
+    awaited: [Option<Recent>; 2],
     pub webs: Webs,
+    pub words: Words,
     /// Batches still to go through.
     homework: u32,
     turn: usize,
@@ -297,8 +322,9 @@ impl Brain {
             next: [0; 2],
             seen: [0.0; 2],
             recent: VecDeque::new(),
-            web: None,
+            awaited: [None, None],
             webs: Webs::default(),
+            words: Words::default(),
             homework: 0,
             turn: 0,
             tally: Tally::default(),
@@ -319,24 +345,45 @@ impl Brain {
         self.end();
         self.tally.choices += 1;
         self.changed = true;
-        self.recent.push_back(Recent { x, since_begin: 0.0, since_end: None, felt: 0.0, asked: false, open: false });
+        self.recent.push_back(Recent { x, since_begin: 0.0, since_end: None, felt: 0.0, asked: false, open: None });
     }
     /// It starts doing this because it was asked to.
     pub fn begin_asked(&mut self, x: Input) {
         self.end();
-        self.recent.push_back(Recent { x, since_begin: 0.0, since_end: None, felt: 0.0, asked: true, open: false });
+        self.recent.push_back(Recent { x, since_begin: 0.0, since_end: None, felt: 0.0, asked: true, open: None });
     }
     /// What it just began with is a web of its own. How long that stays up counts for it, however
     /// much later that is known.
     pub fn spins(&mut self, rng: &mut Rng) {
-        self.settle_web(0.0, rng);
+        self.expect(Due::Web, rng);
+    }
+    /// What it just began with is pointing out a misspelled word. The same goes for that.
+    pub fn points_out(&mut self, rng: &mut Rng) {
+        self.expect(Due::Word, rng);
+    }
+    /// This became of the word.
+    pub fn word_fared(&mut self, how: Outcome, rng: &mut Rng) {
+        let w = &mut self.words;
+        let worth = match how {
+            Outcome::Fixed => WORD_FIXED,
+            Outcome::Left => WORD_LEFT,
+            Outcome::Unclear => return self.settle(Due::Word, 0.0, rng),
+        };
+        w.fixed += (how == Outcome::Fixed) as u32;
+        w.left += (how == Outcome::Left) as u32;
+        w.lately += (worth.signum() - w.lately) * 0.25;
+        self.changed = true;
+        self.settle(Due::Word, worth, rng);
+    }
+    fn expect(&mut self, due: Due, rng: &mut Rng) {
+        self.settle(due, 0.0, rng);
         if let Some(r) = self.recent.back_mut() {
-            r.open = true;
+            r.open = Some(due);
         }
     }
     /// The last web it spun has been up as long as makes a difference.
     pub fn web_lasts(&mut self, rng: &mut Rng) {
-        self.settle_web(WEB_LASTED, rng);
+        self.settle(Due::Web, WEB_LASTED, rng);
     }
     /// The last web it spun came down after so many seconds.
     pub fn web_ended(&mut self, secs: f32, broken: bool, rng: &mut Rng) {
@@ -352,18 +399,18 @@ impl Brain {
             w.lately += (worth / if worth < 0.0 { -WEB_BROKEN } else { WEB_LASTED } - w.lately) * 0.3;
             self.changed = true;
         }
-        self.settle_web(web_worth(secs, broken), rng);
+        self.settle(Due::Web, web_worth(secs, broken), rng);
     }
-    fn settle_web(&mut self, worth: f32, rng: &mut Rng) {
-        if let Some(r) = self.recent.iter_mut().find(|r| r.open) {
-            (r.open, r.felt) = (false, r.felt + worth);
-        } else if let Some(mut r) = self.web.take() {
+    fn settle(&mut self, due: Due, worth: f32, rng: &mut Rng) {
+        if let Some(r) = self.recent.iter_mut().find(|r| r.open == Some(due)) {
+            (r.open, r.felt) = (None, r.felt + worth);
+        } else if let Some(mut r) = self.awaited[due as usize].take() {
             r.felt += worth;
             self.take_in(r, rng);
         } else {
             return;
         }
-        self.diary.web_fared(worth);
+        self.diary.fared(if due == Due::Web { WEAVE } else { TAP }, worth);
     }
     /// If the last thing it did was asked of it: how long ago it began with that.
     pub fn on_request(&self) -> Option<f32> {
@@ -430,10 +477,10 @@ impl Brain {
         }
     }
     fn remember(&mut self, rng: &mut Rng) {
-        match self.recent.pop_front() {
-            Some(r) if r.open => self.web = Some(r),
-            Some(r) => self.take_in(r, rng),
-            None => {}
+        let Some(r) = self.recent.pop_front() else { return };
+        match r.open {
+            Some(due) => self.awaited[due as usize] = Some(r),
+            None => self.take_in(r, rng),
         }
     }
     fn take_in(&mut self, r: Recent, rng: &mut Rng) {
@@ -480,15 +527,23 @@ impl Brain {
                 picks.push((shelf, at, (self.seen[shelf] / all / share).sqrt()));
             }
         }
-        let webs = self.webs.spun as f32;
-        let trust = [all / (all + GROWN_UP), webs / (webs + SPINNER)];
+        let trust = |l: &Lesson| {
+            let (n, enough) = if l.x[WEB_INPUT] != 0 {
+                (self.webs.spun as f32, FEW_WILL_DO)
+            } else if l.x[TAP_INPUT] != 0 {
+                ((self.words.fixed + self.words.left) as f32, FEW_WILL_DO)
+            } else {
+                (all, GROWN_UP)
+            };
+            n / (n + enough)
+        };
         let lessons: Vec<(Lesson, f32)> = picks
             .iter()
             .map(|&(shelf, at, weight)| (&self.memory[shelf][at], weight))
             .filter(|(l, _)| l.heads >> head & 1 == 1)
             .map(|(l, weight)| {
                 let expected = self.born[head].guess(&l.x);
-                (Lesson { y: expected + (l.y - expected) * trust[(l.x[WEB_INPUT] != 0) as usize], ..l.clone() }, weight)
+                (Lesson { y: expected + (l.y - expected) * trust(l), ..l.clone() }, weight)
             })
             .collect();
         self.teachers[head].teach(&mut self.heads[head], Some(&self.born[head]), RATE, lessons.iter().map(|(l, w)| (l, *w)));
@@ -541,6 +596,11 @@ impl Brain {
         for n in [w.secs, w.longest, w.last, w.lately] {
             out.extend(n.to_le_bytes());
         }
+        // And one from before it knew a misspelled word when it saw one.
+        let w = &self.words;
+        out.extend(w.fixed.to_le_bytes());
+        out.extend(w.left.to_le_bytes());
+        out.extend(w.lately.to_le_bytes());
         out
     }
     pub fn save(&mut self, file: &Path) -> std::io::Result<()> {
@@ -590,6 +650,7 @@ impl Brain {
         if let Some(diary) = Diary::read(&mut r, now()) {
             brain.diary = diary;
             brain.webs = Webs::read(&mut r).unwrap_or_default();
+            brain.words = Words::read(&mut r).unwrap_or_default();
         }
         if grown {
             // There are instincts about more things now than it was born with. It starts from those, and
@@ -606,6 +667,12 @@ impl Brain {
 impl Webs {
     fn read(r: &mut Reader) -> Option<Self> {
         Some(Webs { spun: r.u32()?, broken: r.u32()?, lasted: r.u32()?, secs: r.f32()?, longest: r.f32()?, last: r.f32()?, lately: r.f32()?.clamp(-1.0, 1.0) })
+    }
+}
+
+impl Words {
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(Words { fixed: r.u32()?, left: r.u32()?, lately: r.f32()?.clamp(-1.0, 1.0) })
     }
 }
 
@@ -903,6 +970,7 @@ mod tests {
             }
         }
         b.web_ended(77.0, true, &mut rng);
+        b.word_fared(Outcome::Fixed, &mut rng);
         b.close_the_day(&mut rng);
         for _ in 0..50 {
             b.learn(&mut rng);
@@ -916,18 +984,21 @@ mod tests {
         let deeds = |b: &Brain| b.diary.latest().map(|p| (p.deed, p.felt)).collect::<Vec<_>>();
         assert_eq!((deeds(&again), deeds(&again).len()), (deeds(&b), 4));
         assert_eq!((again.webs, again.webs.last), (b.webs, 77.0));
+        assert_eq!((again.words, again.words.fixed), (b.words, 1));
         let whole = std::fs::read(&file).unwrap();
         b.feel(TREATED);
         assert!(b.changed, "worth keeping, even if there was nothing it was for");
         let mut diary = vec![];
         b.diary.write(&mut diary, 0);
-        // Written before it kept count of its webs, before there was a diary, and before there were treats.
-        const WEBS: usize = 7 * 4;
-        for (less, treated, past) in [(WEBS, b.tally.treated, 4), (WEBS + diary.len(), b.tally.treated, 0), (WEBS + diary.len() + 4, 0, 0)] {
+        // Written before it knew about misspelled words, before it kept count of its webs, before there was
+        // a diary, and before there were treats.
+        const WORDS: usize = 3 * 4;
+        const WEBS: usize = WORDS + 7 * 4;
+        for (less, treated, past, webs) in [(WORDS, b.tally.treated, 4, b.webs), (WEBS, b.tally.treated, 4, Webs::default()), (WEBS + diary.len(), b.tally.treated, 0, Webs::default()), (WEBS + diary.len() + 4, 0, 0, Webs::default())] {
             std::fs::write(&file, &whole[..whole.len() - less]).unwrap();
             let old = Brain::load(&file);
             assert_eq!((old.tally, old.lessons()), (Tally { treated, ..b.tally }, b.lessons()));
-            assert_eq!((old.diary.latest().count(), old.webs), (past, Webs::default()));
+            assert_eq!((old.diary.latest().count(), old.webs, old.words), (past, webs, Words::default()));
         }
         for damaged in [&whole[..whole.len() / 2], &whole[..10], b"nonsense".as_slice()] {
             std::fs::write(&file, damaged).unwrap();
