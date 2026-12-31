@@ -5,11 +5,12 @@
 //! to be followed by the other.
 //! `raise cross` goes last and takes no time: how they like being told to stop is for each spider to find
 //! out, so there are no lessons, only a little shyness about it.
+//! `raise warn` comes after that and is the same for stopping them at a button.
 //! `raise check` only reports how the present instincts do, on people it has never met.
 use spider_core::brain::{instincts_file, Brain, Lesson, Net, Teacher, HEADS};
 use spider_core::nursery::{spider, Days, Person, Temper};
 use spider_core::vec2::Rng;
-use spider_core::wits::{CROSS_INPUT, CROSS_SHY, INPUTS, TAP_INPUT, TELL_INPUT};
+use spider_core::wits::{CROSS_INPUT, CROSS_SHY, INPUTS, TAP_INPUT, TELL_INPUT, WARN_INPUT, WARN_SHY};
 
 const PUPILS: u32 = 96;
 const HOURS: f32 = 4.0;
@@ -98,11 +99,16 @@ fn main() {
     let stranger = |i: u32| Temper::ordinary(&mut Rng::new(77_777 + i * 31));
     let random = || Brain::with((0..HEADS).map(|h| Net::random(&mut Rng::new(99 + h as u32))).collect());
     let task = std::env::args().nth(1);
-    if task.as_deref() == Some("cross") {
+    let shy = match task.as_deref() {
+        Some("cross") => Some((CROSS_INPUT, CROSS_SHY)),
+        Some("warn") => Some((WARN_INPUT, WARN_SHY)),
+        _ => None,
+    };
+    if let Some((from, shy)) = shy {
         let mut nets = Brain::hatch().instincts();
         for net in &mut nets {
-            net.forget_from(CROSS_INPUT);
-            net.take_a_view(CROSS_INPUT, CROSS_SHY);
+            net.forget_from(from);
+            net.take_a_view(from, shy);
         }
         std::fs::write("src/instincts.bin", instincts_file(&nets)).unwrap();
         println!("wrote src/instincts.bin, {INPUTS} inputs");

@@ -6,12 +6,13 @@ use crate::vec2::{v, V};
 use std::collections::VecDeque;
 
 /// Everything it can choose to do, by the number the diary knows it by. New ones go at the end.
-pub const NAMES: [&str; DEEDS] = ["stay", "sneak", "stroll", "dash", "wave", "hop", "stalk", "climb", "clean", "hang", "weave", "check", "tap", "cross"];
-pub const DEEDS: usize = 14;
+pub const NAMES: [&str; DEEDS] = ["stay", "sneak", "stroll", "dash", "wave", "hop", "stalk", "climb", "clean", "hang", "weave", "check", "tap", "cross", "warn"];
+pub const DEEDS: usize = 15;
 pub(crate) const WEAVE: usize = 10;
 pub(crate) const CHECK: usize = 11;
 pub(crate) const TAP: usize = 12;
 pub(crate) const CROSS: usize = 13;
+pub(crate) const WARN: usize = 14;
 /// How many of them there were when `notes` was laid out. Those since are told of at its end, up to
 /// `LAID_OUT`; of any newer ones it only says that there was something and how it was taken.
 const FIRST: usize = 10;

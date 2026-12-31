@@ -5,6 +5,7 @@ pub mod api;
 pub mod ball;
 pub mod body;
 pub mod brain;
+pub mod buttons;
 pub mod carry;
 pub mod config;
 pub mod diary;

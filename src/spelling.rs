@@ -266,6 +266,17 @@ impl Proofs {
         let far = |w: &Rect| ((w.min + w.max) * 0.5).dist(from);
         self.to_point_out().filter(|_| self.waiting.is_none()).min_by(|a, b| far(a).total_cmp(&far(b))).copied()
     }
+    /// How many there are in all and how much is written, as of the last look.
+    pub fn extent(&self) -> (usize, usize) {
+        self.page.as_ref().map_or((0, 0), |p| (p.total, p.length))
+    }
+    pub fn page(&self) -> Option<&Proof> {
+        self.page.as_ref()
+    }
+    /// Another look in a moment, when the squiggles have settled.
+    pub fn once_more(&mut self) {
+        (self.owed, self.since_touch) = (1, 1e3);
+    }
     pub fn left_over(&self) -> usize {
         self.to_point_out().count()
     }

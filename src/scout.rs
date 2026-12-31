@@ -1,14 +1,17 @@
 //! Looks at the screen for the spider: what sort of thing is at a spot, and where typing goes.
 //! It asks the same interface that screen readers use, and only for kinds, places and which one
 //! has the keyboard, and in the box being written in for the places of the squiggles under misspelled
-//! words. Names and contents of things are never asked for, with one exception: which app a
-//! notification pop-up comes from, which is written apart from what it says. Finding something by its
+//! words. Names and contents of things are never asked for, with two exceptions: which app a
+//! notification pop-up comes from, which is written apart from what it says, and what the button under
+//! the pointer is called while something is misspelled. That is made into a number here, on the spot, and
+//! the name goes no further. Finding something by its
 //! name is up to `seeker.rs`, and there it is Windows that compares them.
 //!
 //! Every answer comes from the program being looked at, so this happens on a thread of its own,
 //! seldom, and with a limit on how long it may take. A browser that has been asked once keeps the
 //! answers ready from then on, which costs it a little; `look` in spider.json turns all of it off.
 use crate::windows_app::program_of;
+use spider_core::buttons::{number_of, Button};
 use spider_core::mind::Rect;
 use spider_core::spelling::{Proof, COUNTED};
 use spider_core::vec2::{v, V};
@@ -37,6 +40,8 @@ pub enum Ask {
     Focus { box_too: bool, closely: bool },
     /// Where are misspelled words in the box that is being written in?
     Proofread,
+    /// What button is here, if any?
+    Button(V),
     /// Whose notification is in this pop-up window?
     PopUp(isize),
 }
@@ -46,6 +51,7 @@ pub enum Answer {
     Devices { microphone: bool, camera: bool },
     /// None if that program does not say, or there is no such box.
     Proof { proof: Option<Proof>, millis: f32 },
+    Button(Option<Button>),
     /// Nothing is `shown` in between two of them.
     PopUp { shown: bool, from: Option<String>, close: Option<Rect> },
 }
@@ -88,6 +94,7 @@ pub fn start() -> (Sender<Ask>, Receiver<Answer>) {
                     let proof = eyes.as_ref().and_then(|e| e.proofread());
                     Some(Answer::Proof { proof, millis: began.elapsed().as_secs_f32() * 1000.0 })
                 }
+                Some(Ask::Button(at)) => Some(Answer::Button(eyes.as_ref().and_then(|e| e.button(at)))),
                 Some(Ask::PopUp(window)) => eyes.as_ref().and_then(|e| e.pop_up(window as HWND)),
                 None => None,
             };
@@ -226,23 +233,46 @@ impl Eyes {
         };
         let (sender, close) = (part(self.sender.as_ref()?)?, part(self.close.as_ref()?)?);
         let from = sender.as_ref().and_then(|s| {
-            let mut name: BSTR = std::ptr::null();
-            let result = s.method::<unsafe extern "system" fn(*mut c_void, *mut BSTR) -> i32>(23)(s.raw(), &mut name);
-            if result < 0 || name.is_null() {
-                return None;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, SysStringLen(name) as usize));
-            SysFreeString(name);
+            let text = called(s)?;
             Some(text.trim().chars().take(80).collect::<String>()).filter(|t| !t.is_empty())
         });
         Some(Answer::PopUp { shown: sender.is_some() || close.is_some(), from, close: close.map(|c| describe(&c).frame) })
     }
 
     unsafe fn at(&self, p: V) -> Option<Thing> {
+        self.found_at(p).map(|t| describe(&t))
+    }
+    /// The button there, or the one that what is there is part of, such as its picture or label.
+    unsafe fn button(&self, p: V) -> Option<Button> {
+        let mut it = self.found_at(p)?;
+        let mut walker = None;
+        for _ in 0..4 {
+            let thing = describe(&it);
+            if thing.ours {
+                return None;
+            }
+            if thing.kind == Kind::Button {
+                return Some(Button { number: number_of(&called(&it)?)?, frame: thing.frame });
+            }
+            if !matches!(thing.kind, Kind::Text | Kind::Picture | Kind::Blank) || thing.document {
+                return None;
+            }
+            if walker.is_none() {
+                let mut w = null_mut();
+                let result = self.uia.method::<unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32>(14)(self.uia.raw(), &mut w);
+                walker = Com::owned(result, w);
+            }
+            let (w, mut up) = (walker.as_ref()?, null_mut());
+            let result = w.method::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void) -> i32>(9)(w.raw(), it.raw(), self.wanted.raw(), &mut up);
+            it = Com::owned(result, up)?;
+        }
+        None
+    }
+    unsafe fn found_at(&self, p: V) -> Option<Com> {
         let mut found = null_mut();
         let spot = POINT { x: p.x as i32, y: p.y as i32 };
         let result = self.uia.method::<unsafe extern "system" fn(*mut c_void, POINT, *mut c_void, *mut *mut c_void) -> i32>(11)(self.uia.raw(), spot, self.wanted.raw(), &mut found);
-        Com::owned(result, found).map(|t| describe(&t))
+        Com::owned(result, found)
     }
     unsafe fn look(&self, p: V, radius: f32) -> Sight {
         // Where it stands, the patch that catches the mouse is in the way, so look past it.
@@ -417,6 +447,18 @@ unsafe fn numbers<'a, T>(list: *const SAFEARRAY) -> &'a [T] {
         Some(l) if l.cDims == 1 && !l.pvData.is_null() && l.cbElements as usize == std::mem::size_of::<T>() => std::slice::from_raw_parts(l.pvData.cast(), l.rgsabound[0].cElements as usize),
         _ => &[],
     }
+}
+
+/// What it is called.
+unsafe fn called(it: &Com) -> Option<String> {
+    let mut name: BSTR = std::ptr::null();
+    let result = it.method::<unsafe extern "system" fn(*mut c_void, *mut BSTR) -> i32>(23)(it.raw(), &mut name);
+    if result < 0 || name.is_null() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, SysStringLen(name) as usize));
+    SysFreeString(name);
+    Some(text)
 }
 
 unsafe fn describe(t: &Com) -> Thing {

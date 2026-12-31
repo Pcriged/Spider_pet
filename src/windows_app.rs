@@ -42,6 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TRAY: u32 = WM_APP + 1;
 const TAP_KEY: i32 = 1;
+const STOP_KEY: i32 = 1 + 1;
 /// On/off entries of the tray menu; the position in this list is also the bit that ticks it.
 const SWITCHES: [(*const u16, fn(&mut Config) -> &mut bool); 11] = [
     (w!("Act out remote control"), |c| &mut c.auto),
@@ -715,6 +716,7 @@ impl Creature {
                 "since_response": b.diary.ignored(),
                 "webs": {"ended": b.webs.spun, "broken_within_2_min": b.webs.broken, "up_5_min_or_more": b.webs.lasted, "average_secs": (b.webs.secs / b.webs.spun.max(1) as f32).round(), "longest_secs": b.webs.longest.round(), "last_secs": b.webs.last.round()},
                 "words": {"fixed": b.words.fixed, "left": b.words.left},
+                "warnings": {"fixed": b.warnings.fixed, "left": b.warnings.left},
                 "stops": {"felt": b.stops.felt, "ignored": b.stops.ignored},
             })),
             "job": m.job.as_ref().map(|j| serde_json::json!({"label": j.label, "value": j.value})),
@@ -1078,13 +1080,17 @@ pub fn run() {
     let desk = Desk { orders: order_tx, board: board.clone(), screen: screen_size() };
     let http_error = api::serve_http(t.cfg.port, desk.clone()).err().map(|e| e.to_string());
 
-    // Windows only tells about this one combination, and to no other program.
-    let shortcut = shortcut::read(&t.cfg.tap_key);
-    let tap_key = shortcut.is_some_and(|(held, key)| unsafe { RegisterHotKey(null_mut(), TAP_KEY, held | MOD_NOREPEAT, key) } != 0);
-    if !tap_key && !t.cfg.tap_key.trim().is_empty() {
-        let text = if shortcut.is_some() { format!("Another program already uses {}", t.cfg.tap_key.trim()) } else { format!("I cannot use \"{}\" as a shortcut", t.cfg.tap_key.trim()) };
-        t.all[0].mind.push(Act::Say { text, secs: 6.0 });
+    // Windows only tells about these two combinations, and no other program.
+    let mut works = [false; 2];
+    for (i, (id, keys)) in [(TAP_KEY, t.cfg.tap_key.trim().to_string()), (STOP_KEY, t.cfg.stop_key.trim().to_string())].into_iter().enumerate() {
+        let shortcut = shortcut::read(&keys);
+        works[i] = shortcut.is_some_and(|(held, key)| unsafe { RegisterHotKey(null_mut(), id, held | MOD_NOREPEAT, key) } != 0);
+        if !works[i] && !keys.is_empty() {
+            let text = if shortcut.is_some() { format!("Another program already uses {keys}") } else { format!("I cannot use \"{keys}\" as a shortcut") };
+            t.all[0].mind.push(Act::Say { text, secs: 6.0 });
+        }
     }
+    let [tap_key, stop_key] = works;
 
     let (ask, answers) = scout::start();
     let (mut ticket, mut look_ms, mut proof_ms) = (0u32, 0.0f32, 0.0f32);
@@ -1116,14 +1122,18 @@ pub fn run() {
         unsafe {
             MsgWaitForMultipleObjects(0, null(), 0, pause, QS_ALLINPUT);
             let mut msg: MSG = std::mem::zeroed();
-            let mut typos = false;
+            let (mut typos, mut halt) = (false, false);
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
                     break 'life;
                 }
                 typos |= msg.message == WM_HOTKEY && msg.wParam == TAP_KEY as usize;
+                halt |= msg.message == WM_HOTKEY && msg.wParam == STOP_KEY as usize;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if halt && t.visible {
+                t.all[0].mind.asked_to_stop(cursor());
             }
             if typos && t.visible {
                 if t.cfg.look {
@@ -1375,6 +1385,7 @@ pub fn run() {
                     proof_ms = millis;
                     mind.looked_over(proof);
                 }
+                Answer::Button(button) => mind.on_button(button),
                 Answer::PopUp { shown, from, close } => {
                     let over = toast.as_mut().and_then(|pop_up| pop_up.seen(shown, from, close));
                     if over.is_some_and(|notice| t.popups.learn(&notice)) {
@@ -1416,6 +1427,9 @@ pub fn run() {
             if t.cfg.look && t.visible && (watching && t.cfg.tap_typos || mind.on_typo_request()) {
                 if mind.wants_to_look_over() {
                     let _ = ask.send(Ask::Proofread);
+                }
+                if watching && mind.wants_to_know_button(pointer) {
+                    let _ = ask.send(Ask::Button(pointer));
                 }
             } else if watching {
                 mind.looked_over(None);
@@ -1478,7 +1492,7 @@ pub fn run() {
             "screen": [screen.x, screen.y], "display_scale": display_scale(), "size": t.cfg.size, "style": t.cfg.style, "profile": t.shelf.loaded(), "visible": t.visible,
             "auto": t.cfg.auto, "stalking": t.all[0].mind.hunt.on, "climb": t.cfg.climb, "flies": t.cfg.flies, "health": t.cfg.health,
             "follow_scroll": t.cfg.follow_scroll, "touch_surfaces": surfaces, "last_scroll": last_scroll.map(|(by, down, when)| serde_json::json!({"by": by, "down": down > 0.0, "secs_ago": when.elapsed().as_secs()})),
-            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "tap_typos": t.cfg.tap_typos, "tap_key": {"keys": t.cfg.tap_key, "works": tap_key}, "typos": {"in_sight": t.all[0].mind.typos_in_sight(), "look_ms": (proof_ms * 10.0).round() / 10.0}, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
+            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "tap_typos": t.cfg.tap_typos, "tap_key": {"keys": t.cfg.tap_key, "works": tap_key}, "stop_key": {"keys": t.cfg.stop_key, "works": stop_key}, "on_button": t.all[0].mind.minds_button(), "typos": {"in_sight": t.all[0].mind.typos_in_sight(), "look_ms": (proof_ms * 10.0).round() / 10.0}, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
             "remote_control_active": watcher.agent_active(), "untouched_secs": untouched_secs().round(), "person_away_secs": presence.away.round(),
             "windows": scenery.iter().filter(|w| w.solid()).count(), "fullscreen_app": fullscreen, "fly": t.all[0].mind.fly.as_ref().map(|f| format!("{:?}", f.flight)),
             "pc": doctor.readings(), "http_port": t.cfg.port, "http_error": http_error,

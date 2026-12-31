@@ -204,7 +204,19 @@ impl Mind {
     /// Somebody wants it to tell them to stop.
     pub fn say_stop(&mut self, pointer: V) {
         let to = self.at_the_hand(pointer);
-        self.push(Act::Cross { to, tries: 0 });
+        self.push(Act::Cross { to, tries: 0, warn: false });
+    }
+    /// The same with a key, which leaves the pointer where it is. On a button, with something misspelled in
+    /// what they are writing, it is about that.
+    pub fn asked_to_stop(&mut self, pointer: V) {
+        self.queue.retain(|a| !matches!(a, Act::Cross { .. }));
+        if matches!(self.now, Some(Act::Cross { .. })) {
+            self.abandon();
+        }
+        let to = self.at_the_hand(pointer);
+        let warn = self.wits.buttons.under.is_some() && self.wits.proofs.left_over() > 0;
+        self.push(Act::Cross { to, tries: 0, warn });
+        self.asked_for();
     }
     /// So near the pointer that its front legs cross right at the tip, but with its body, which catches the
     /// mouse, clear of it. Not where the arrow would hide them, if there is room elsewhere, nor on what is
@@ -218,24 +230,26 @@ impl Mind {
             let caret = self.wits.scene.caret.map_or(0.0, |c| (1.6 - c.dist(at) / (34.0 * s)).clamp(0.0, 1.0));
             let d = (at - pointer).norm_or(ARROW);
             let hidden = ((d.x * ARROW.x + d.y * ARROW.y - 0.4) * 2.0).clamp(0.0, 1.0);
-            9.0 * no_go as u8 as f32 + 3.0 * caret + hidden + 0.001 * at.dist(self.body.pos) / s
+            // Its body is not to keep anyone from the button.
+            let on_it = self.wits.buttons.under.is_some_and(|b| b.frame.min.x - 28.0 * s < at.x && at.x < b.frame.max.x + 28.0 * s && b.frame.min.y - 28.0 * s < at.y && at.y < b.frame.max.y + 28.0 * s);
+            9.0 * no_go as u8 as f32 + 3.0 * caret + 2.0 * on_it as u8 as f32 + hidden + 0.001 * at.dist(self.body.pos) / s
         };
         let spots = [0.0, 0.6, -0.6, 1.2, -1.2, 1.9, -1.9, 2.6, -2.6].map(|turn| pointer + way.rot(turn) * (AT_HAND * s));
         spots.into_iter().min_by(|a, b| cost(*a).total_cmp(&cost(*b))).map_or(pointer, |at| screen.clamp(at, 30.0 * s))
     }
     /// Front legs up and apart, down into a cross, and once more for those who did not get it.
-    pub(crate) fn cross(&mut self, to: V, tries: u8, dt: f32, pointer: V) {
+    pub(crate) fn cross(&mut self, to: V, tries: u8, warn: bool, dt: f32, pointer: V) {
         let s = self.body.s;
         if self.beats == 0 {
             // They have something better to do than look at it.
-            if self.whim && self.wits.hands_full() {
+            if self.whim && (self.wits.hands_full() || warn && self.wits.buttons.under.is_none()) {
                 return self.finish();
             }
             if !self.travel_to(to, dt) {
                 return;
             }
             if tries < 3 && (pointer.dist(self.body.pos) - AT_HAND * s).abs() > 25.0 * s {
-                self.now = Some(Act::Cross { to: self.at_the_hand(pointer), tries: tries + 1 });
+                self.now = Some(Act::Cross { to: self.at_the_hand(pointer), tries: tries + 1, warn });
                 return;
             }
             (self.beats, self.clock) = (1, 0.0);
@@ -247,6 +261,9 @@ impl Mind {
                 return;
             }
             (self.beats, self.clock) = (2, 0.0);
+            if warn {
+                self.wits.buttons.told();
+            }
         }
         // How far crossed: 0 is up and apart. It comes down fast and goes up at leisure.
         let t = self.clock;

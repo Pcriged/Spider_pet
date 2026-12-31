@@ -42,6 +42,8 @@ pub struct Config {
     pub tap_typos: bool,
     /// Keys that make it do that right away, also with `tap_typos` off. "" for none.
     pub tap_key: String,
+    /// Keys that make it cross its legs at the pointer: stop. "" for none.
+    pub stop_key: String,
     /// Let the person pick it up with the mouse and put it down somewhere else.
     pub pick_up: bool,
     /// Where it was last put down, in screen pixels. Remove this line and it moves back to its corner.
@@ -56,7 +58,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { port: 7748, auto: true, size: 1.0, hide_from_capture: false, web_after_mins: 2.0, point_web_after_secs: 20.0, stalk: false, climb: true, flies: true, health: true, kick_notifications: false, follow_scroll: true, think: true, look: true, tap_typos: true, tap_key: "Ctrl+Alt+S".into(), pick_up: true, home: None, style: Style::default(), accent: None }
+        Config { port: 7748, auto: true, size: 1.0, hide_from_capture: false, web_after_mins: 2.0, point_web_after_secs: 20.0, stalk: false, climb: true, flies: true, health: true, kick_notifications: false, follow_scroll: true, think: true, look: true, tap_typos: true, tap_key: "Ctrl+Alt+S".into(), stop_key: "Ctrl+Alt+X".into(), pick_up: true, home: None, style: Style::default(), accent: None }
     }
 }
 

@@ -6,10 +6,10 @@
 //! credited to what the spider was doing then, and less and less to what it did before.
 //! Several networks learn side by side from different shares of the lessons. Where they have seen
 //! little they disagree, and since it follows a different one every few minutes it tries things out.
-use crate::diary::{Diary, TAP, WEAVE};
+use crate::diary::{Diary, TAP, WARN, WEAVE};
 use crate::vec2::Rng;
 use crate::spelling::Outcome;
-use crate::wits::{CROSS_INPUT, INPUTS, TAP_INPUT, WEB_INPUT};
+use crate::wits::{pair_of, CROSS_INPUT, INPUTS, PAIRS, TAP_INPUT, WARN_INPUT, WEB_INPUT};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -69,6 +69,8 @@ const GROWN_UP: f32 = 1500.0;
 /// The same for webs, for words it points out and for telling them to stop, which are few, but each of them says plainly how it
 /// fared.
 const FEW_WILL_DO: f32 = 6.0;
+/// And for one button in one program, about which nothing but trying it can tell.
+const ONE_OR_TWO: f32 = 1.5;
 /// How strongly it is drawn back to what it was born with, so a few odd days do not undo everything.
 const NATURE: f32 = 0.004;
 
@@ -222,6 +224,7 @@ impl Teacher {
 enum Due {
     Web,
     Word,
+    Button,
 }
 
 /// Something it did lately, whose outcome is still coming in.
@@ -286,6 +289,20 @@ pub struct Stops {
     pub in_vain: u32,
 }
 
+/// What became of stopping someone at a button with something misspelled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Warnings {
+    pub fixed: u32,
+    pub left: u32,
+    /// How often it has found out about each button in each program, as far as it can tell them apart.
+    pub tried: [u32; PAIRS],
+}
+impl Default for Warnings {
+    fn default() -> Self {
+        Warnings { fixed: 0, left: 0, tried: [0; PAIRS] }
+    }
+}
+
 #[derive(Clone)]
 pub struct Brain {
     born: Vec<Net>,
@@ -297,10 +314,11 @@ pub struct Brain {
     seen: [f32; 2],
     recent: VecDeque<Recent>,
     /// The web it spun some time ago and that is still up, and the same for a word.
-    awaited: [Option<Recent>; 2],
+    awaited: [Option<Recent>; 3],
     pub webs: Webs,
     pub words: Words,
     pub stops: Stops,
+    pub warnings: Warnings,
     /// Batches still to go through.
     homework: u32,
     turn: usize,
@@ -337,10 +355,11 @@ impl Brain {
             next: [0; 2],
             seen: [0.0; 2],
             recent: VecDeque::new(),
-            awaited: [None, None],
+            awaited: [None, None, None],
             webs: Webs::default(),
             words: Words::default(),
             stops: Stops::default(),
+            warnings: Warnings::default(),
             homework: 0,
             turn: 0,
             tally: Tally::default(),
@@ -391,6 +410,21 @@ impl Brain {
         self.changed = true;
         self.settle(Due::Word, worth, rng);
     }
+    /// What it just began with is stopping them at a button. The same goes for that.
+    pub fn warns(&mut self, rng: &mut Rng) {
+        self.expect(Due::Button, rng);
+    }
+    pub fn warning_fared(&mut self, how: Outcome, rng: &mut Rng) {
+        let worth = match how {
+            Outcome::Fixed => WORD_FIXED,
+            Outcome::Left => WORD_LEFT,
+            Outcome::Unclear => 0.0,
+        };
+        self.warnings.fixed += (how == Outcome::Fixed) as u32;
+        self.warnings.left += (how == Outcome::Left) as u32;
+        self.changed = true;
+        self.settle(Due::Button, worth, rng);
+    }
     fn expect(&mut self, due: Due, rng: &mut Rng) {
         self.settle(due, 0.0, rng);
         if let Some(r) = self.recent.back_mut() {
@@ -426,7 +460,7 @@ impl Brain {
         } else {
             return;
         }
-        self.diary.fared(if due == Due::Web { WEAVE } else { TAP }, worth);
+        self.diary.fared([WEAVE, TAP, WARN][due as usize], worth);
     }
     /// If the last thing it did was asked of it: how long ago it began with that.
     pub fn on_request(&self) -> Option<f32> {
@@ -512,6 +546,9 @@ impl Brain {
         } else {
             shelf[self.next[telling]] = lesson;
         }
+        if let Some(i) = pair_of(&r.x) {
+            self.warnings.tried[i] += 1;
+        }
         if r.x[CROSS_INPUT] != 0 {
             let s = &mut self.stops;
             *[&mut s.ignored, &mut s.felt][telling] += 1;
@@ -553,6 +590,8 @@ impl Brain {
                 (self.webs.spun as f32, FEW_WILL_DO)
             } else if l.x[TAP_INPUT] != 0 {
                 ((self.words.fixed + self.words.left) as f32, FEW_WILL_DO)
+            } else if l.x[WARN_INPUT] != 0 {
+                (pair_of(&l.x).map_or(0, |i| self.warnings.tried[i]) as f32, ONE_OR_TWO)
             } else if l.x[CROSS_INPUT] != 0 {
                 ((self.stops.ignored + self.stops.felt) as f32, FEW_WILL_DO)
             } else {
@@ -627,6 +666,9 @@ impl Brain {
         // And one from before it could tell anybody to stop here.
         let s = &self.stops;
         out.extend([s.ignored, s.felt, s.in_vain].iter().flat_map(|n| n.to_le_bytes()));
+        // And one from before it minded the buttons here.
+        let w = &self.warnings;
+        out.extend([w.fixed, w.left].iter().chain(&w.tried).flat_map(|n| n.to_le_bytes()));
         out
     }
     pub fn save(&mut self, file: &Path) -> std::io::Result<()> {
@@ -678,6 +720,7 @@ impl Brain {
             brain.webs = Webs::read(&mut r).unwrap_or_default();
             brain.words = Words::read(&mut r).unwrap_or_default();
             brain.stops = Stops::read(&mut r).unwrap_or_default();
+            brain.warnings = Warnings::read(&mut r).unwrap_or_default();
         }
         if grown {
             // There are instincts about more things now than it was born with. It starts from those, and
@@ -694,6 +737,16 @@ impl Brain {
 impl Webs {
     fn read(r: &mut Reader) -> Option<Self> {
         Some(Webs { spun: r.u32()?, broken: r.u32()?, lasted: r.u32()?, secs: r.f32()?, longest: r.f32()?, last: r.f32()?, lately: r.f32()?.clamp(-1.0, 1.0) })
+    }
+}
+
+impl Warnings {
+    fn read(r: &mut Reader) -> Option<Self> {
+        let mut w = Warnings { fixed: r.u32()?, left: r.u32()?, tried: [0; PAIRS] };
+        for n in &mut w.tried {
+            *n = r.u32()?;
+        }
+        Some(w)
     }
 }
 
@@ -1005,6 +1058,7 @@ mod tests {
         b.web_ended(77.0, true, &mut rng);
         b.word_fared(Outcome::Fixed, &mut rng);
         b.close_the_day(&mut rng);
+        b.warnings.tried[5] = 9;
         b.stops = Stops { ignored: 4, felt: 3, in_vain: 2 };
         for _ in 0..50 {
             b.learn(&mut rng);
@@ -1019,6 +1073,7 @@ mod tests {
         assert_eq!((deeds(&again), deeds(&again).len()), (deeds(&b), 4));
         assert_eq!((again.webs, again.webs.last), (b.webs, 77.0));
         assert_eq!((again.words, again.words.fixed, again.stops), (b.words, 1, Stops { ignored: 4, felt: 3, in_vain: 2 }));
+        assert_eq!(again.warnings, b.warnings);
         let whole = std::fs::read(&file).unwrap();
         b.feel(TREATED);
         assert!(b.changed, "worth keeping, even if there was nothing it was for");
@@ -1026,7 +1081,8 @@ mod tests {
         b.diary.write(&mut diary, 0);
         // Written before it could tell anybody to stop, before it knew about misspelled words, before it kept count of its webs, before there was
         // a diary, and before there were treats.
-        const STOPS: usize = 3 * 4;
+        const BUTTONS: usize = (2 + PAIRS) * 4;
+        const STOPS: usize = BUTTONS + 3 * 4;
         const WORDS: usize = STOPS + 3 * 4;
         const WEBS: usize = WORDS + 7 * 4;
         for (less, treated, past, webs) in [(WORDS, b.tally.treated, 4, b.webs), (WEBS, b.tally.treated, 4, Webs::default()), (WEBS + diary.len(), b.tally.treated, 0, Webs::default()), (WEBS + diary.len() + 4, 0, 0, Webs::default())] {

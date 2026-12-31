@@ -67,7 +67,8 @@ pub enum Act {
     Show { thing: Rect, to: V },
     /// Go there, next to the pointer, and cross its front legs at it: stop. If the pointer has moved on by
     /// then it goes after it, but not for ever.
-    Cross { to: V, tries: u8 },
+    /// `warn` if it is about this button while there are misspelled words.
+    Cross { to: V, tries: u8, warn: bool },
     /// Go there because it wants to.
     Wander { to: V, pace: Pace },
     /// In a person's hand until `Mind::put_down`.
@@ -1233,7 +1234,7 @@ impl Mind {
             Act::Check { to, topic } => self.tell(to, topic, dt, pointer),
             Act::Tap { word, to } => self.tap_word(word, to, dt, pointer),
             Act::Show { thing, to } => self.show(thing, to, dt, pointer),
-            Act::Cross { to, tries } => self.cross(to, tries, dt, pointer),
+            Act::Cross { to, tries, warn } => self.cross(to, tries, warn, dt, pointer),
             Act::Wander { to, pace } => {
                 if self.wander(to, pace, dt) {
                     self.finish();

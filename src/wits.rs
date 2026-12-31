@@ -3,7 +3,8 @@
 //! only where things are, what sort they are and how busy the person is.
 use crate::body::Stance;
 use crate::brain::{Brain, Input, MOVED, PETTED, SENT_AWAY, TREATED, WEB_SECS};
-use crate::diary::{CHECK, CROSS, NAMES, NOTES, TAP, WEAVE};
+use crate::buttons::{Button, Buttons};
+use crate::diary::{CHECK, CROSS, NAMES, NOTES, TAP, WARN, WEAVE};
 use crate::mind::{Act, Fx, Mind, Mood, Rect, Senses};
 use crate::scenery::{top_at, Window};
 use crate::spelling::{Outcome, Proof, Proofs, Reply};
@@ -86,6 +87,8 @@ pub enum Deed {
     Tap { to: V, word: Rect },
     /// Cross its front legs at the pointer: stop. `told` if that was somebody else's idea.
     Cross { to: V, told: bool },
+    /// The same because of the button they are on, with something misspelled in what they wrote.
+    Warn { to: V, button: u32 },
 }
 /// A web it might spin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,6 +117,7 @@ impl Deed {
             Deed::Check { .. } => CHECK,
             Deed::Tap { .. } => TAP,
             Deed::Cross { .. } => CROSS,
+            Deed::Warn { .. } => WARN,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -209,6 +213,9 @@ pub struct Wits {
     web_doubts: f32,
     pub(crate) rounds: Rounds,
     pub(crate) proofs: Proofs,
+    pub(crate) buttons: Buttons,
+    /// Seconds before it minds a button again.
+    warn_doubts: f32,
     /// Seconds since it last told them to stop, and before it thinks about that again.
     since_cross: f32,
     cross_doubts: f32,
@@ -260,6 +267,8 @@ impl Default for Wits {
             since_trip: 0.0,
             since_back: 1e6,
             since_cross: 1e6,
+            buttons: Buttons::default(),
+            warn_doubts: 0.0,
             cross_doubts: CROSS_DOUBT_SECS[1],
             at_it: 0.0,
             was_away: false,
@@ -309,7 +318,21 @@ pub const TELL_INPUT: usize = WEB_INPUT + WEAVING;
 pub const TAP_INPUT: usize = TELL_INPUT + TELLING;
 /// And for telling them to stop.
 pub const CROSS_INPUT: usize = TAP_INPUT + TAPPING;
-pub const INPUTS: usize = CROSS_INPUT + CROSSING;
+/// And for telling them so at a button.
+pub const WARN_INPUT: usize = CROSS_INPUT + CROSSING;
+const WARN_APPS: usize = 8;
+const BUTTONS: usize = 16;
+/// Buttons in programs it can tell apart. With more of them some share a place.
+pub const PAIRS: usize = 48;
+const PAIR_INPUT: usize = WARN_INPUT + 8 + WARN_APPS + BUTTONS;
+pub const INPUTS: usize = PAIR_INPUT + PAIRS;
+/// Which button in which program this is about, if it is about one.
+pub fn pair_of(x: &Input) -> Option<usize> {
+    x[PAIR_INPUT..].iter().position(|x| *x != 0)
+}
+fn pair(app: u32, button: u32) -> usize {
+    mix(app, button) as usize % PAIRS
+}
 
 /// Pointer distance, in body units, that counts as touching it.
 const TOUCH: f32 = 34.0;
@@ -341,6 +364,12 @@ const CROSS_PATIENCE: u32 = 4;
 /// often it means nothing.
 const CROSS_NAGGING: (f32, f32) = (0.3, 2400.0);
 const CROSS_SECS: [f32; 2] = [4.0, 60.0];
+/// What it expects of minding a button. It keeps trying some it knows nothing about, since there is no other
+/// way to find out: between these, whatever it makes of others.
+pub const WARN_SHY: f32 = -0.03;
+const WARN_NEW: [f32; 2] = [-0.06, 0.0];
+/// Seconds between two of them.
+const WARN_AGAIN_SECS: f32 = 12.0;
 /// Seconds off the PC that count as a break.
 const BREAK_SECS: f32 = 180.0;
 /// Even with no idea how it will be taken it does not come up to anyone's hand lightly.
@@ -445,6 +474,11 @@ impl Mind {
     pub fn looked_over(&mut self, proof: Option<Proof>) {
         let how = self.wits.proofs.looked(proof);
         self.word_fared(how);
+        let (how, unsure) = self.wits.buttons.looked(self.wits.proofs.page());
+        self.warning_fared(how);
+        if unsure {
+            self.wits.proofs.once_more();
+        }
     }
     fn word_fared(&mut self, how: Option<Outcome>) {
         let Some(how) = how else { return };
@@ -526,10 +560,70 @@ impl Mind {
         self.wits.since_cross = 0.0;
         self.wits.musing = Musing::Rest(self.rng.range(2.0, 5.0));
         self.quiet = 0.0;
-        self.start_whim(Act::Cross { to, tries: 0 });
+        self.start_whim(Act::Cross { to, tries: 0, warn: false });
         true
     }
+    /// Whether somebody should tell what button the pointer is on, with `on_button`. Only while there is
+    /// something misspelled, and once the pointer has come to rest.
+    pub fn wants_to_know_button(&mut self, pointer: V) -> bool {
+        let w = &mut self.wits;
+        w.brain.is_some() && !w.hidden && w.proofs.left_over() > 0 && w.pointer_speed < 160.0 && !w.scene.dragging && w.buttons.curious(pointer)
+    }
+    pub fn on_button(&mut self, button: Option<Button>) {
+        self.wits.buttons.is(button);
+    }
+    pub fn minds_button(&self) -> bool {
+        self.wits.buttons.under.is_some()
+    }
+    /// They are on a button, with something misspelled in what they wrote. It decides at once, and once.
+    fn mind_the_button(&mut self, senses: Senses) {
+        let w = &self.wits;
+        let Some(button) = w.buttons.under.filter(|_| !w.buttons.weighed) else { return };
+        let idle = self.now.is_none() || self.whim && matches!(self.now, Some(Act::Wander { .. } | Act::Wave | Act::Hop | Act::Check { .. }));
+        let free = idle && self.queue.is_empty() && self.body.stance == Stance::Ground && self.alert.is_none() && self.job.is_none() && self.agent.is_none() && self.fly.is_none();
+        if !free || w.brain.is_none() || w.proofs.left_over() == 0 || w.warn_doubts > 0.0 || w.buttons.waiting() || w.hands_full() || w.scene.microphone || w.scene.camera || self.staying > 0.0 || !senses.human || senses.fullscreen || self.alone(senses) {
+            return;
+        }
+        self.wits.buttons.weighed = true;
+        self.wits.head = (self.rng.unit() * crate::brain::HEADS as f32) as usize;
+        let to = self.at_the_hand(senses.pointer);
+        let (deed, sight) = (Deed::Warn { to, button: button.number }, self.glance(to));
+        let mut hopes = self.hope(&deed, sight, senses);
+        if self.wits.brain.as_ref().is_some_and(|b| b.warnings.tried[pair(self.wits.scene.app, button.number)] == 0) {
+            hopes = hopes.clamp(WARN_NEW[0], WARN_NEW[1]);
+        }
+        if hopes + self.whim_of_the_moment() < self.whim_of_the_moment() {
+            return;
+        }
+        self.abandon();
+        let x = self.describe(&deed, sight, senses);
+        self.wits.thought = Some(Thought { deed, onto: sight.kind, hopes, staying: 0.0, considered: 2 });
+        if let Some(brain) = &mut self.wits.brain {
+            brain.begin(x);
+            brain.diary.begin(WARN, to);
+            brain.warns(&mut self.rng);
+        }
+        self.about_button(button, false);
+        self.wits.here = sight;
+        self.wits.since_trip = 0.0;
+        self.wits.musing = Musing::Rest(self.rng.range(2.0, 5.0));
+        self.quiet = 0.0;
+        self.start_whim(Act::Cross { to, tries: 0, warn: true });
+    }
+    fn about_button(&mut self, button: Button, asked: bool) {
+        let (total, length) = self.wits.proofs.extent();
+        self.wits.buttons.set_out(button.frame, self.wits.scene.app, total, length, asked);
+        self.wits.warn_doubts = WARN_AGAIN_SECS;
+    }
+    fn warning_fared(&mut self, how: Option<Outcome>) {
+        let Some(how) = how else { return };
+        if let Some(brain) = &mut self.wits.brain {
+            brain.warning_fared(how, &mut self.rng);
+        }
+    }
     pub fn person_clicked(&mut self, at: V) {
+        let how = self.wits.buttons.clicked(at);
+        self.warning_fared(how);
         self.wits.clicks = (self.wits.clicks + 0.35).min(1.0);
         self.wits.clicked = Some(at);
         // Perhaps on a better spelling.
@@ -616,6 +710,7 @@ impl Mind {
             Act::CleanUp if self.own_web() => Deed::CleanUp,
             Act::Check { to, topic } => Deed::Check { to, topic },
             Act::Tap { word, to } => Deed::Tap { to, word },
+            Act::Cross { to, warn: true, .. } if self.wits.buttons.under.is_some() => Deed::Warn { to, button: self.wits.buttons.under.map_or(0, |b| b.number) },
             Act::Cross { to, .. } => Deed::Cross { to, told: true },
             Act::Hang { window, along, length, .. } => {
                 let Some(w) = self.windows.iter().find(|w| w.id == window) else { return };
@@ -634,7 +729,12 @@ impl Mind {
                 brain.spins(&mut self.rng);
             } else if deed.number() == TAP {
                 brain.points_out(&mut self.rng);
+            } else if deed.number() == WARN {
+                brain.warns(&mut self.rng);
             }
+        }
+        if let (Deed::Warn { .. }, Some(button)) = (deed, self.wits.buttons.under) {
+            self.about_button(button, true);
         }
         if deed.number() == CROSS {
             self.wits.since_cross = 0.0;
@@ -833,6 +933,7 @@ impl Mind {
         }
         w.web_doubts -= dt;
         w.cross_doubts -= dt;
+        w.warn_doubts -= dt;
         if senses.away > BREAK_SECS {
             w.at_it = 0.0;
         }
@@ -858,6 +959,9 @@ impl Mind {
         let how = self.wits.proofs.tick(dt, self.wits.scene.app, senses.untouched < 8.0, on_its_way);
         self.word_fared(how);
         self.reply_about_typos(senses.pointer);
+        let how = self.wits.buttons.tick(dt, senses.pointer, self.wits.scene.app);
+        self.warning_fared(how);
+        self.mind_the_button(senses);
         if (began && near_words) || rushed {
             self.startle();
         }
@@ -1171,7 +1275,7 @@ impl Mind {
             Deed::CleanUp => {}
             Deed::Check { to, topic } => self.start_whim(Act::Check { to, topic }),
             // Decided elsewhere.
-            Deed::Weave { .. } | Deed::Tap { .. } | Deed::Cross { .. } => {}
+            Deed::Weave { .. } | Deed::Tap { .. } | Deed::Cross { .. } | Deed::Warn { .. } => {}
             Deed::Hang { window, along, length, .. } => {
                 self.wits.since_trip = 0.0;
                 let secs = self.rng.range(6.0, 11.0);
@@ -1186,7 +1290,7 @@ impl Mind {
     /// Where a deed would put it.
     fn bound_for(&self, deed: &Deed) -> V {
         match deed {
-            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } | Deed::Tap { to, .. } | Deed::Cross { to, .. } => *to,
+            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } | Deed::Tap { to, .. } | Deed::Cross { to, .. } | Deed::Warn { to, .. } => *to,
             Deed::CleanUp => self.web.as_ref().map_or(self.body.pos, |w| w.hub),
             _ => self.body.pos,
         }
@@ -1199,6 +1303,9 @@ impl Mind {
         }
         if let Deed::Tap { to, word } = deed {
             return self.describe_tap(*to, word, senses);
+        }
+        if let Deed::Warn { button, .. } = deed {
+            return self.describe_warning(*button);
         }
         if let Deed::Cross { told, .. } = deed {
             return self.describe_cross(*told, senses);
@@ -1389,8 +1496,28 @@ impl Mind {
             p.yes(scene.over_text);
             p.put(log(scene.app_secs, 3600.0));
             p.one_of(mix(scene.app, 600) as usize % CROSS_APPS, CROSS_APPS);
-            debug_assert_eq!(p.n, INPUTS);
+            debug_assert_eq!(p.n, WARN_INPUT);
         }
+        p.x
+    }
+    /// And at a button: which it is, in which program, and how much is wrong.
+    fn describe_warning(&self, button: u32) -> Input {
+        let (w, scene) = (&self.wits, &self.wits.scene);
+        let turn = scene.hour / 24.0 * std::f32::consts::TAU;
+        let (_, length) = w.proofs.extent();
+        let mut p = Pen { x: [0; INPUTS], n: WARN_INPUT };
+        p.yes(true);
+        p.put(log(w.proofs.left_over() as f32, 12.0));
+        p.put(length as f32 / crate::spelling::COUNTED as f32);
+        p.put(log(w.since_key, 60.0));
+        p.put(turn.sin());
+        p.put(turn.cos());
+        p.yes(scene.weekend);
+        p.yes(self.windows.iter().find(|w| !w.covered).is_some_and(|w| w.filled));
+        p.one_of(mix(scene.app, 700) as usize % WARN_APPS, WARN_APPS);
+        p.one_of(mix(button, 800) as usize % BUTTONS, BUTTONS);
+        p.one_of(pair(scene.app, button), PAIRS);
+        debug_assert_eq!(p.n, INPUTS);
         p.x
     }
     /// The same for spinning a web. How long that will stay up has nothing to do with how welcome it is
@@ -2326,6 +2453,99 @@ mod tests {
             }
         }
         assert_eq!(waits, [1, 2, 3, 4]);
+    }
+    const SEND: Rect = Rect { min: v(1300.0, 700.0), max: v(1380.0, 730.0) };
+    /// They wrote something in that program, with a word wrong, and go to that button. Whether it stopped them.
+    /// Then they put the word right, or press the button all the same.
+    fn send(m: &mut Mind, app: u32, name: &str, heeds: bool, wrong: bool) -> bool {
+        m.stop();
+        (m.wits.scene.app, m.wits.scene.field) = (app, Some(Rect { min: v(300.0, 300.0), max: v(1200.0, 700.0) }));
+        let bad = [word(700.0, 400.0, 64.0)];
+        let mut words = &bad[..wrong as usize];
+        // It may tap on the word, which is not what this is about.
+        m.wits.proofs.doubts = 1e9;
+        let at = v(1340.0, 715.0);
+        let step = |m: &mut Mind, words: &[Rect], pointer: V, secs: f32| {
+            let mut stopped = false;
+            for _ in 0..(secs * 60.0) as i32 {
+                if m.wants_to_look_over() {
+                    m.looked_over(Some(Proof { words: words.to_vec(), total: words.len(), length: 60, whole: true }));
+                }
+                if m.wants_to_know_button(pointer) {
+                    let button = SEND.contains(pointer).then(|| Button { number: crate::buttons::number_of(name).unwrap(), frame: SEND });
+                    m.on_button(button);
+                }
+                m.tick(1.0 / 60.0, senses(pointer));
+                stopped |= m.doing() == "cross" && m.body.legs[0].hand.is_some();
+            }
+            stopped
+        };
+        m.wits.cross_doubts = 1e9;
+        m.wits.proofs.touched();
+        step(m, words, v(700.0, 500.0), 13.0);
+        let stopped = step(m, words, at, 3.0);
+        if heeds {
+            words = &[];
+            m.wits.proofs.touched();
+        } else {
+            m.person_clicked(at);
+        }
+        step(m, words, v(700.0, 500.0), 8.0);
+        if stopped {
+            m.close_the_day();
+            let (brain, rng) = (m.wits.brain.as_mut().unwrap(), &mut m.rng);
+            while brain.learn(rng) {}
+        }
+        stopped
+    }
+    #[test]
+    fn it_finds_out_by_itself_where_a_typo_matters() {
+        let mut got = [0; 4];
+        let mut first = [0; 2];
+        for i in 0..8 {
+            let mut m = thinker();
+            m.rng = Rng::new(70 + i);
+            m.wits.brain.as_mut().unwrap().diligence = 1.0;
+            for round in 0..40 {
+                // Mail, chat, and another button in mail.
+                let mail = send(&mut m, 11, "Send", true, true);
+                let chat = send(&mut m, 22, "Send", false, true);
+                let bold = send(&mut m, 11, "Bold", false, true);
+                if round < 5 {
+                    (first[0], first[1]) = (first[0] + mail as i32, first[1] + chat as i32);
+                }
+                if round >= 30 {
+                    (got[0], got[1], got[2]) = (got[0] + mail as i32, got[1] + chat as i32, got[2] + bold as i32);
+                    got[3] += send(&mut m, 11, "Send", true, false) as i32;
+                }
+            }
+        }
+        println!("at first {first:?} of 40, in the end {got:?} of 80");
+        assert!(got[0] >= 70 && got[1] <= 16 && got[2] <= 16 && got[3] == 0, "{first:?} {got:?}");
+    }
+    #[test]
+    fn it_can_be_taught_at_the_button_itself() {
+        let mut m = thinker();
+        m.wits.scene.field = Some(Rect { min: v(300.0, 300.0), max: v(1200.0, 700.0) });
+        m.wits.proofs.doubts = 1e9;
+        let at = v(1340.0, 715.0);
+        m.looked_over(Some(Proof { words: vec![word(700.0, 400.0, 64.0)], total: 1, length: 60, whole: true }));
+        (0..30).for_each(|_| m.tick(1.0 / 60.0, senses(at)));
+        m.wits.warn_doubts = 1e9;
+        assert!(m.wants_to_know_button(at));
+        m.on_button(Some(Button { number: 5, frame: SEND }));
+        m.asked_to_stop(at);
+        (0..240).for_each(|_| m.tick(1.0 / 60.0, senses(at)));
+        m.treat();
+        let b = m.wits.brain.as_ref().unwrap();
+        assert_eq!(b.diary.latest().next().map(|p| (NAMES[p.deed], p.felt)), Some(("warn", TREATED)));
+        let x = m.describe(&Deed::Warn { to: at, button: 5 }, Sight::default(), senses(at));
+        assert!(x[..WARN_INPUT].iter().all(|x| *x == 0) && pair_of(&x) == Some(pair(0, 5)));
+        // Anywhere else that is the plain sign.
+        m.stop();
+        m.tick(1.0 / 60.0, senses(v(200.0, 200.0)));
+        m.asked_to_stop(v(200.0, 200.0));
+        assert!(matches!(m.queue.back(), Some(Act::Cross { warn: false, .. })));
     }
     #[test]
     fn saying_stop_has_nothing_to_do_with_anything_else() {
