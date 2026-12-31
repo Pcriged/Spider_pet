@@ -92,7 +92,9 @@ It learns whose to leave alone. Reach for an app's pop-up once and it stops kick
 
 It learns whether you care. Fixing a word it tapped on counts in its favour, leaving it for 40 seconds or sending it as it is counts against, and it keeps programs apart, so it can come to help a lot with mail and seldom with chat. If you never fix any, it all but stops. A word you leave, such as a name, it lets be in that program until it is restarted. It cannot tell which word that is, only how long it looks on the screen, so now and then it will spare another one of the same length; "Add to dictionary" in the program itself settles a name for good.
 
-This works where the program marks misspelled words for screen readers, and asks for nothing but where those marks are, never for the text. Password boxes are not looked at. It has been tried in Word, and in Edge and Chrome in plain text boxes and in the kind web mail and chat use. Programs that keep their squiggles to themselves get no taps. It takes 5 to 20 ms after a pause, up to 130 ms in a very long text, on a thread of its own. "Tap on misspelled words" in the tray, or `tap_typos` in `spider.json`, turns it off; it needs "Look where it steps" and "Think for itself". `words` under `brain` in `status.json` counts the fixed and the left ones.
+**Ctrl+Alt+S** makes it go right away, whatever it feels like and also during calls. Press it again for the next word; it goes through them in reading order, including those it had learned to let be. A hop means there are no squiggles, which is not quite the same as no mistakes: browsers do not always check text that was pasted in. Fixing the word or petting it afterwards counts in its favour, and leaving the word counts for nothing, since you asked. It works with "Tap on misspelled words" turned off as well, if you only want it to come when called. Change the keys with `tap_key` in `spider.json` and start it again; `""` is for none. It says so when another program already uses them. Where AltGr+S writes a letter, as on a Polish keyboard, pick other ones, since Windows takes AltGr for Ctrl+Alt. Windows tells the spider about this one combination only.
+
+This works where the program marks misspelled words for screen readers, and asks for nothing but where those marks are, never for the text. Password boxes are not looked at. It has been tried in Word, in Claude's desktop app, and in Edge and Chrome in plain text boxes and in the kind web mail and chat use. Programs that keep their squiggles to themselves get no taps. It takes 5 to 20 ms after a pause, up to 130 ms in a very long text, on a thread of its own. "Tap on misspelled words" in the tray, or `tap_typos` in `spider.json`, turns it off; it needs "Look where it steps" and "Think for itself". `words` under `brain` in `status.json` counts the fixed and the left ones.
 
 ## Its own mind
 
@@ -143,6 +145,7 @@ What it was doing at the time gets most of the credit or blame, and what it did 
 | `wits.rs`, `brain.rs` | What it notices and could do, as numbers; the neural network and its memory |
 | `scout.rs` | What is at a spot, where typing goes, and where the squiggles are (Windows only) |
 | `spelling.rs` | Which misspelled words it has pointed out, and what became of them |
+| `shortcut.rs` | Reads a key combination such as "Ctrl+Alt+S" |
 | `nursery.rs`, `examples/raise.rs` | Simulated people, and raising the instincts in `instincts.bin` on them |
 | `antics.rs`, `duties.rs` | Tricks, and useful work |
 | `carry.rs`, `handle.rs` | Being picked up and put down; the invisible patch a person takes hold of (Windows only) |

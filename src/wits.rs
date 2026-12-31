@@ -6,7 +6,7 @@ use crate::brain::{Brain, Input, MOVED, PETTED, SENT_AWAY, TREATED, WEB_SECS};
 use crate::diary::{CHECK, NAMES, NOTES, TAP, WEAVE};
 use crate::mind::{Act, Fx, Mind, Mood, Rect, Senses};
 use crate::scenery::{top_at, Window};
-use crate::spelling::{Outcome, Proof, Proofs};
+use crate::spelling::{Outcome, Proof, Proofs, Reply};
 use crate::vec2::{v, V};
 use crate::vitals::{Rounds, Topic, TOPICS};
 use crate::web::Web;
@@ -365,7 +365,42 @@ impl Mind {
     /// Whether somebody should look for misspelled words in what is being written, and answer with
     /// `looked_over`. That may be a page rather than a box, but there is a text cursor in either.
     pub fn wants_to_look_over(&mut self) -> bool {
-        self.wits.brain.is_some() && !self.wits.hidden && (self.wits.scene.field.is_some() || self.wits.scene.caret.is_some()) && self.wits.proofs.curious()
+        let writing = self.wits.brain.is_some() && (self.wits.scene.field.is_some() || self.wits.scene.caret.is_some());
+        !self.wits.hidden && (writing || self.on_typo_request()) && self.wits.proofs.curious()
+    }
+    /// The person wants to know where something is misspelled. Unlike when it thinks of that by itself,
+    /// it is not up to it whether, when or which.
+    pub fn asked_for_typos(&mut self) {
+        self.queue.retain(|a| !matches!(a, Act::Tap { .. }));
+        if matches!(self.now, Some(Act::Tap { .. })) {
+            self.abandon();
+        }
+        self.wits.proofs.ask();
+    }
+    /// That is not over yet, so it may look even if it is not to do so by itself.
+    pub fn on_typo_request(&self) -> bool {
+        self.wits.proofs.on_request() || self.now.iter().chain(&self.queue).any(|a| matches!(a, Act::Tap { .. }))
+    }
+    fn reply_about_typos(&mut self, pointer: V) {
+        let Some(reply) = self.wits.proofs.reply() else { return };
+        let text = match reply {
+            Reply::Word(word) => {
+                let to = self.beside_word(word, pointer);
+                self.push(Act::Tap { word, to });
+                return self.asked_for();
+            }
+            Reply::AllRight => {
+                if self.now.is_none() || self.whim && !matches!(self.now, Some(Act::Hop)) {
+                    self.abandon();
+                    self.cheer();
+                }
+                return;
+            }
+            Reply::OutOfSight(1) => "There is one, further up or down".into(),
+            Reply::OutOfSight(n) => format!("There are {n}, further up or down"),
+            Reply::NoTelling => "I cannot see any squiggles here".into(),
+        };
+        self.push(Act::Say { text, secs: 3.0 });
     }
     /// Misspelled words in that box; None if there is no telling.
     pub fn typos_in_sight(&self) -> Option<usize> {
@@ -414,7 +449,7 @@ impl Mind {
             brain.diary.begin(TAP, to);
             brain.points_out(&mut self.rng);
         }
-        self.wits.proofs.set_out(word);
+        self.wits.proofs.set_out(word, false);
         self.wits.here = sight;
         self.wits.since_trip = 0.0;
         self.wits.musing = Musing::Rest(self.rng.range(1.5, 4.0));
@@ -472,7 +507,7 @@ impl Mind {
     /// what they like, just as if it had thought of it by itself.
     pub fn asked_for(&mut self) {
         let Some(act) = self.queue.back().filter(|_| self.wits.brain.is_some()) else { return };
-        if matches!(act, Act::Wave | Act::Hop | Act::Ride | Act::Hang { .. } | Act::CleanUp | Act::Weave | Act::Check { .. }) {
+        if matches!(act, Act::Wave | Act::Hop | Act::Ride | Act::Hang { .. } | Act::CleanUp | Act::Weave | Act::Check { .. } | Act::Tap { .. }) {
             self.wits.wanted.push(act.clone());
             self.wits.since_asked = 0.0;
             // Whatever is typed from now on is about what comes of this.
@@ -481,6 +516,9 @@ impl Mind {
     }
     /// It begins with something from the queue. If that was asked for, its brain should know.
     pub(crate) fn oblige(&mut self, act: &Act, senses: Senses) {
+        if let Act::Tap { word, .. } = *act {
+            self.wits.proofs.set_out(word, true);
+        }
         let asked = self.wits.wanted.iter().position(|w| w == act).map(|i| self.wits.wanted.remove(i)).is_some();
         if self.queue.is_empty() {
             self.wits.wanted.clear();
@@ -505,6 +543,7 @@ impl Mind {
             Act::Ride => Deed::Climb,
             Act::CleanUp if self.own_web() => Deed::CleanUp,
             Act::Check { to, topic } => Deed::Check { to, topic },
+            Act::Tap { word, to } => Deed::Tap { to, word },
             Act::Hang { window, along, length, .. } => {
                 let Some(w) = self.windows.iter().find(|w| w.id == window) else { return };
                 Deed::Hang { window, along, length, to: self.knot(w, along) + v(0.0, length * self.body.s) }
@@ -520,6 +559,8 @@ impl Mind {
             brain.diary.begin_asked(deed.number(), to);
             if deed.number() == WEAVE {
                 brain.spins(&mut self.rng);
+            } else if deed.number() == TAP {
+                brain.points_out(&mut self.rng);
             }
         }
         self.wits.asked = true;
@@ -736,6 +777,7 @@ impl Mind {
         let on_its_way = matches!(self.now, Some(Act::Tap { .. }));
         let how = self.wits.proofs.tick(dt, self.wits.scene.app, senses.untouched < 8.0, on_its_way);
         self.word_fared(how);
+        self.reply_about_typos(senses.pointer);
         if (began && near_words) || rushed {
             self.startle();
         }
@@ -1902,6 +1944,91 @@ mod tests {
         m.wits.scene.caret = None;
         m.person_typed();
         assert!((0..600).all(|_| { m.tick(1.0 / 60.0, senses(v(1800.0, 100.0))); !m.wants_to_look_over() }));
+    }
+    #[test]
+    fn asked_for_the_words_it_goes_through_them() {
+        let words = [word(700.0, 400.0, 64.0), word(900.0, 400.0, 85.0), word(600.0, 460.0, 71.0)];
+        let mut m = writer(&words);
+        // It would not by itself, has been put where it is, and is in the middle of something.
+        keen(&mut m, false);
+        m.staying = 100.0;
+        m.wits.scene.microphone = true;
+        m.start_whim(Act::Wander { to: v(1500.0, 900.0), pace: Pace::Stroll });
+        for k in [0, 1, 2, 0] {
+            m.person_typed();
+            m.asked_for_typos();
+            assert_eq!(until_tapped(&mut m, &words, 5.0), Some(words[k]), "press {k}");
+        }
+        // Keys go on, and that is no reason to turn back.
+        m.asked_for_typos();
+        let went = (0..300).any(|_| { m.person_typed(); run_writer(&mut m, &words, 1.0 / 59.0); m.pointing_out() == Some(words[1]) });
+        assert!(went);
+    }
+    #[test]
+    fn asking_costs_nothing_and_a_fix_still_counts() {
+        let words = [word(700.0, 400.0, 64.0), word(900.0, 400.0, 85.0)];
+        let mut m = writer(&words);
+        let counts = |m: &Mind| m.wits.brain.as_ref().map(|b| (b.words.fixed, b.words.left)).unwrap();
+        m.asked_for_typos();
+        assert_eq!(until_tapped(&mut m, &words, 5.0), Some(words[0]));
+        for _ in 0..70 {
+            m.wits.scene.microphone = true;
+            m.person_typed();
+            run_writer(&mut m, &words, 1.0);
+        }
+        assert_eq!(counts(&m), (0, 0), "left as it is");
+        m.asked_for_typos();
+        let first = until_tapped(&mut m, &words, 5.0).unwrap();
+        run_writer(&mut m, &words, 2.0);
+        // Put right, and at once on to the next.
+        let rest: Vec<Rect> = words.iter().filter(|w| **w != first).copied().collect();
+        m.person_typed();
+        m.asked_for_typos();
+        assert_eq!(until_tapped(&mut m, &rest, 5.0), Some(rest[0]));
+        assert_eq!(counts(&m), (1, 0));
+        m.person_typed();
+        m.asked_for_typos();
+        let mut hopped = false;
+        for _ in 0..300 {
+            run_writer(&mut m, &[], 1.0 / 59.0);
+            hopped |= m.doing() == "hop";
+        }
+        assert!(hopped);
+        assert_eq!(counts(&m), (2, 0));
+        assert!(!m.on_typo_request());
+    }
+    #[test]
+    fn asked_where_there_is_nothing_to_tap_on_it_says_so() {
+        let ask = |answer: Option<Proof>, think: bool| {
+            let mut m = writer(&[]);
+            if !think {
+                m.wits.brain = None;
+            }
+            run_writer(&mut m, &[], 6.0);
+            m.asked_for_typos();
+            let mut did = vec![];
+            for _ in 0..240 {
+                if m.wants_to_look_over() && answer.as_ref().is_none_or(|a| a.length > 0) {
+                    m.looked_over(answer.clone());
+                }
+                m.tick(1.0 / 60.0, senses(v(1800.0, 100.0)));
+                did.push(m.bubble.as_ref().map_or(m.doing().to_string(), |b| b.0.clone()));
+            }
+            // Unless it waits to see what they make of its answer.
+            assert_eq!(m.on_typo_request(), did.iter().any(|d| d == "tap"));
+            did
+        };
+        let said = |did: &[String], what: &str| did.iter().any(|d| d.contains(what));
+        let page = |words: &[Rect], total, length| Some(Proof { words: words.to_vec(), total, length, whole: true });
+        for think in [true, false] {
+            assert!(said(&ask(page(&[], 0, 40), think), "hop"));
+            assert!(said(&ask(page(&[], 1, 40), think), "There is one, further"));
+            assert!(said(&ask(page(&[], 3, 40), think), "There are 3, further"));
+            assert!(said(&ask(None, think), "cannot see"));
+            // Nobody answers at all.
+            assert!(said(&ask(page(&[], 0, 0), think), "cannot see"));
+            assert!(said(&ask(page(&[word(700.0, 400.0, 64.0)], 1, 40), think), "tap"));
+        }
     }
     #[test]
     fn a_name_is_pointed_out_once() {

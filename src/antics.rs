@@ -146,7 +146,7 @@ impl Mind {
     /// clears off.
     pub(crate) fn tap_word(&mut self, word: Rect, to: V, dt: f32, pointer: V) {
         if self.beats == 0 {
-            if self.wits.busy_writing() {
+            if self.whim && self.wits.busy_writing() {
                 return self.finish();
             }
             if !self.travel_to(to, dt) {

@@ -19,6 +19,7 @@ pub mod popups;
 pub mod profiles;
 pub mod reminders;
 pub mod scenery;
+pub mod shortcut;
 pub mod spelling;
 pub mod style;
 pub mod touch;

@@ -13,6 +13,7 @@ use spider_core::profiles::{Shelf, Soul, Wish};
 use spider_core::reminders;
 use spider_core::popups::Popups;
 use spider_core::scenery::{mark_covered, Window};
+use spider_core::shortcut;
 use spider_core::style::Style;
 use spider_core::vec2::{v, V};
 use spider_core::watcher::{Pointer, Presence, Report, Watcher};
@@ -33,11 +34,12 @@ use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, RegisterHotKey, LASTINPUTINFO, MOD_NOREPEAT};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TRAY: u32 = WM_APP + 1;
+const TAP_KEY: i32 = 1;
 /// On/off entries of the tray menu; the position in this list is also the bit that ticks it.
 const SWITCHES: [(*const u16, fn(&mut Config) -> &mut bool); 11] = [
     (w!("Act out remote control"), |c| &mut c.auto),
@@ -969,6 +971,14 @@ pub fn run() {
     let desk = Desk { orders: order_tx, board: board.clone(), screen: screen_size() };
     let http_error = api::serve_http(t.cfg.port, desk.clone()).err().map(|e| e.to_string());
 
+    // Windows only tells about this one combination, and to no other program.
+    let shortcut = shortcut::read(&t.cfg.tap_key);
+    let tap_key = shortcut.is_some_and(|(held, key)| unsafe { RegisterHotKey(null_mut(), TAP_KEY, held | MOD_NOREPEAT, key) } != 0);
+    if !tap_key && !t.cfg.tap_key.trim().is_empty() {
+        let text = if shortcut.is_some() { format!("Another program already uses {}", t.cfg.tap_key.trim()) } else { format!("I cannot use \"{}\" as a shortcut", t.cfg.tap_key.trim()) };
+        t.all[0].mind.push(Act::Say { text, secs: 6.0 });
+    }
+
     let (ask, answers) = scout::start();
     let (mut ticket, mut look_ms, mut proof_ms) = (0u32, 0.0f32, 0.0f32);
     let (mut front, mut curious_where, mut since_focus, mut since_box, mut since_saved): (HWND, bool, f32, f32, f32) = (null_mut(), true, 0.0, 0.0, 0.0);
@@ -999,12 +1009,21 @@ pub fn run() {
         unsafe {
             MsgWaitForMultipleObjects(0, null(), 0, pause, QS_ALLINPUT);
             let mut msg: MSG = std::mem::zeroed();
+            let mut typos = false;
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
                     break 'life;
                 }
+                typos |= msg.message == WM_HOTKEY && msg.wParam == TAP_KEY as usize;
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if typos && t.visible {
+                if t.cfg.look {
+                    t.all[0].mind.asked_for_typos();
+                } else {
+                    t.all[0].mind.push(Act::Say { text: "I would have to look for that, and you turned that off".into(), secs: 4.0 });
+                }
             }
         }
         let dt = then.elapsed().as_secs_f32().min(0.12);
@@ -1260,7 +1279,8 @@ pub fn run() {
             let mind = &mut t.all[0].mind;
             mind.wits.hidden = !t.visible;
             mind.wits.scene.dragging = handle::hands_full();
-            if mind.wits.brain.is_some() && t.visible && !fullscreen && human && presence.away < 60.0 {
+            let watching = mind.wits.brain.is_some() && t.visible && !fullscreen && human && presence.away < 60.0;
+            if watching {
                 if unsafe { GetForegroundWindow() } != front {
                     if let Some((now, app)) = scout::front_program() {
                         front = now;
@@ -1282,11 +1302,14 @@ pub fn run() {
                     (since_focus, curious_where) = (0.0, false);
                     let _ = ask.send(Ask::Focus { box_too: box_too && t.cfg.look, closely: t.cfg.look });
                 }
-                if !t.cfg.look || !t.cfg.tap_typos {
-                    mind.looked_over(None);
-                } else if mind.wants_to_look_over() {
+            }
+            // Asked outright, it may look even if it is not to do so by itself.
+            if t.cfg.look && t.visible && (watching && t.cfg.tap_typos || mind.on_typo_request()) {
+                if mind.wants_to_look_over() {
                     let _ = ask.send(Ask::Proofread);
                 }
+            } else if watching {
+                mind.looked_over(None);
             }
         }
         for c in &mut t.all {
@@ -1346,7 +1369,7 @@ pub fn run() {
             "screen": [screen.x, screen.y], "display_scale": display_scale(), "size": t.cfg.size, "style": t.cfg.style, "profile": t.shelf.loaded(), "visible": t.visible,
             "auto": t.cfg.auto, "stalking": t.all[0].mind.hunt.on, "climb": t.cfg.climb, "flies": t.cfg.flies, "health": t.cfg.health,
             "follow_scroll": t.cfg.follow_scroll, "touch_surfaces": surfaces, "last_scroll": last_scroll.map(|(by, down, when)| serde_json::json!({"by": by, "down": down > 0.0, "secs_ago": when.elapsed().as_secs()})),
-            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "tap_typos": t.cfg.tap_typos, "typos": {"in_sight": t.all[0].mind.typos_in_sight(), "look_ms": (proof_ms * 10.0).round() / 10.0}, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
+            "kick_notifications": t.cfg.kick_notifications, "popups": t.popups.apps.iter().map(|(name, a)| (name, serde_json::json!({"left_alone": a.left_alone(), "wanted": (a.wanted * 100.0).round() / 100.0, "reached": a.reached, "closed": a.closed, "ignored": a.ignored}))).collect::<HashMap<_, _>>(), "pick_up": t.cfg.pick_up, "think": t.cfg.think, "look": t.cfg.look, "look_ms": (look_ms * 10.0).round() / 10.0, "tap_typos": t.cfg.tap_typos, "tap_key": {"keys": t.cfg.tap_key, "works": tap_key}, "typos": {"in_sight": t.all[0].mind.typos_in_sight(), "look_ms": (proof_ms * 10.0).round() / 10.0}, "hidden_from_capture": t.cfg.hide_from_capture, "web_after_mins": t.cfg.web_after_mins,
             "remote_control_active": watcher.agent_active(), "untouched_secs": untouched_secs().round(), "person_away_secs": presence.away.round(),
             "windows": scenery.iter().filter(|w| w.solid()).count(), "fullscreen_app": fullscreen, "fly": t.all[0].mind.fly.as_ref().map(|f| format!("{:?}", f.flight)),
             "pc": doctor.readings(), "http_port": t.cfg.port, "http_error": http_error,

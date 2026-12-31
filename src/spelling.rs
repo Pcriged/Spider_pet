@@ -28,6 +28,17 @@ pub enum Outcome {
     Unclear,
 }
 
+/// What there is to say to someone who asks where something is misspelled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reply {
+    /// Here, for one.
+    Word(Rect),
+    /// So many, but none where it can be seen.
+    OutOfSight(usize),
+    AllRight,
+    NoTelling,
+}
+
 /// Seconds after the last key or click before it looks, and before it looks once more, since the
 /// squiggles may come late.
 const LOOKS_AFTER: [f32; 2] = [0.9, 3.5];
@@ -37,6 +48,12 @@ const LEFT_SECS: f32 = 40.0;
 /// Words left alone that it remembers. They are only known by their size, so with too many of them
 /// it would take others for one of these.
 const LET_BE: usize = 24;
+/// Asked where something is misspelled it looks at once, and again after so many seconds if it found
+/// nothing, since the squiggles may come late. This long it waits for an answer.
+const ASKED_LOOKS: [f32; 2] = [0.0, 0.7];
+const PATIENCE: f32 = 2.5;
+/// Asked again within so many seconds, it goes on with the next word.
+const TURN_SECS: f32 = 60.0;
 
 struct Waiting {
     word: Rect,
@@ -48,6 +65,14 @@ struct Waiting {
     secs: Option<f32>,
     /// It was gone when it last looked.
     gone: bool,
+    /// They wanted to know. Then leaving it says nothing about pointing out words.
+    asked: bool,
+}
+#[derive(Default)]
+struct Asked {
+    secs: f32,
+    looks: usize,
+    answers: usize,
 }
 
 #[derive(Default)]
@@ -55,12 +80,17 @@ pub(crate) struct Proofs {
     app: u32,
     page: Option<Proof>,
     waiting: Option<Waiting>,
+    asked: Option<Asked>,
+    /// The one it went to last, and how long ago.
+    last: Option<(Rect, f32)>,
     /// By program and size.
     let_be: Vec<(u32, V)>,
     /// Looks still to take, and how long since the text may have changed and since it last looked.
     owed: usize,
     since_touch: f32,
     since_look: f32,
+    /// It wants a look now, whatever is being typed.
+    at_once: bool,
     /// Whether there has been an answer since it wanted to be sure.
     sure: bool,
     /// Seconds before it thinks about tapping again.
@@ -88,9 +118,12 @@ impl Proofs {
         self.since_touch += dt;
         self.since_look += dt;
         self.doubts -= dt;
+        self.asked.iter_mut().for_each(|a| a.secs += dt);
+        self.last.iter_mut().for_each(|l| l.1 += dt);
         if app != self.app {
             self.app = app;
             self.page = None;
+            self.last = None;
             self.touched();
             return self.settle(Outcome::Unclear);
         }
@@ -114,6 +147,18 @@ impl Proofs {
     }
     /// Whether somebody should have a look at the text for it.
     pub fn curious(&mut self) -> bool {
+        if std::mem::take(&mut self.at_once) {
+            self.since_look = 0.0;
+            return true;
+        }
+        if let Some(a) = &mut self.asked {
+            let due = a.looks < ASKED_LOOKS.len() && a.secs >= ASKED_LOOKS[a.looks];
+            if due {
+                a.looks += 1;
+                self.since_look = 0.0;
+            }
+            return due;
+        }
         let due = self.owed > 0 && self.since_touch > LOOKS_AFTER[LOOKS_AFTER.len() - self.owed] && self.since_look > BETWEEN_LOOKS;
         if due {
             self.owed -= 1;
@@ -121,9 +166,44 @@ impl Proofs {
         }
         due
     }
+    /// The person asks where something is misspelled.
+    pub fn ask(&mut self) {
+        self.asked = Some(Asked::default());
+    }
+    /// They did, and it is not over yet.
+    pub fn on_request(&self) -> bool {
+        self.asked.is_some() || self.waiting.as_ref().is_some_and(|w| w.asked)
+    }
+    /// What to tell them, as soon as that is clear.
+    pub fn reply(&mut self) -> Option<Reply> {
+        let a = self.asked.as_ref()?;
+        let over = a.answers >= ASKED_LOOKS.len() || a.secs > PATIENCE;
+        // They may have just put the last one right, which takes a second look to be sure of.
+        let unsettled = self.waiting.as_ref().is_some_and(|w| w.gone);
+        let page = self.page.as_ref().filter(|_| a.answers > 0);
+        let reply = match (page, self.in_turn()) {
+            (Some(_), Some(word)) if over || !unsettled => Reply::Word(word),
+            _ if !over => return None,
+            (Some(p), _) if p.total > 0 => Reply::OutOfSight(p.total),
+            (Some(_), _) => Reply::AllRight,
+            (None, _) => Reply::NoTelling,
+        };
+        self.asked = None;
+        Some(reply)
+    }
+    /// The one after that it went to last, or else the first. Even one it had better leave alone.
+    fn in_turn(&self) -> Option<Rect> {
+        let after = |w: &&Rect| {
+            self.last.as_ref().is_some_and(|(l, secs)| {
+                let same_line = (w.min.y - l.min.y).abs() < size(l).y * 0.5;
+                *secs < TURN_SECS && if same_line { w.min.x > l.min.x + 3.0 } else { w.min.y > l.min.y }
+            })
+        };
+        self.words().iter().find(after).or(self.words().first()).copied()
+    }
     /// It wants to be sure before it taps.
     pub fn look_again(&mut self) {
-        (self.owed, self.since_touch, self.since_look, self.sure) = (1, 1e3, 1e3, false);
+        (self.at_once, self.sure) = (true, false);
     }
     /// Whether the word is still where it was, once there is an answer to that.
     pub fn seen_again(&self, word: &Rect) -> Option<bool> {
@@ -133,6 +213,7 @@ impl Proofs {
     /// Somebody had that look. None if there is nothing to look at, or no telling.
     pub fn looked(&mut self, page: Option<Proof>) -> Option<Outcome> {
         self.sure = true;
+        self.asked.iter_mut().for_each(|a| a.answers += 1);
         self.page = page;
         let (Some(w), Some(p)) = (&mut self.waiting, &self.page) else { return None };
         w.secs?;
@@ -155,11 +236,17 @@ impl Proofs {
     }
     fn settle(&mut self, how: Outcome) -> Option<Outcome> {
         let w = self.waiting.take()?;
-        if how == Outcome::Left {
-            self.let_be.push((self.app, size(&w.word)));
-            if self.let_be.len() > LET_BE {
-                self.let_be.remove(0);
+        match how {
+            Outcome::Left if w.asked => return Some(Outcome::Unclear),
+            Outcome::Left => {
+                self.let_be.push((self.app, size(&w.word)));
+                if self.let_be.len() > LET_BE {
+                    self.let_be.remove(0);
+                }
             }
+            // Not a name after all.
+            Outcome::Fixed => self.let_be.retain(|(app, s)| *app != self.app || !same_size(*s, size(&w.word))),
+            Outcome::Unclear => {}
         }
         Some(how)
     }
@@ -182,15 +269,16 @@ impl Proofs {
     pub fn in_sight(&self) -> Option<usize> {
         self.page.as_ref().map(|p| p.words.len())
     }
-    /// It is off to tap on this one.
-    pub fn set_out(&mut self, word: Rect) {
+    /// It is off to tap on this one, because it was asked to or by its own choice.
+    pub fn set_out(&mut self, word: Rect, asked: bool) {
         let (total, length) = self.page.as_ref().map_or((0, 0), |p| (p.total, p.length));
-        self.waiting = Some(Waiting { word, alike: alike(self.words(), size(&word)), total, length, secs: None, gone: false });
+        self.waiting = Some(Waiting { word, alike: alike(self.words(), size(&word)), total, length, secs: None, gone: false, asked });
+        self.last = Some((word, 0.0));
     }
     /// It tapped on it. What was in the text when it set out may have changed on the way.
     pub fn tapped(&mut self) {
         if let Some(w) = self.waiting.take() {
-            self.set_out(w.word);
+            self.set_out(w.word, w.asked);
             self.waiting.iter_mut().for_each(|w| w.secs = Some(0.0));
         }
     }
@@ -211,7 +299,7 @@ mod tests {
     fn waiting(words: &[Rect], length: usize) -> Proofs {
         let mut p = Proofs::default();
         assert_eq!(p.looked(page(words, length)), None);
-        p.set_out(words[0]);
+        p.set_out(words[0], false);
         p.tapped();
         p
     }
