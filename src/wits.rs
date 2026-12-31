@@ -362,10 +362,10 @@ impl Mind {
         self.wits.since_key = 0.0;
         self.wits.proofs.touched();
     }
-    /// Whether somebody should look for misspelled words in the box being written in, and answer with
-    /// `looked_over`.
+    /// Whether somebody should look for misspelled words in what is being written, and answer with
+    /// `looked_over`. That may be a page rather than a box, but there is a text cursor in either.
     pub fn wants_to_look_over(&mut self) -> bool {
-        self.wits.brain.is_some() && !self.wits.hidden && self.wits.scene.field.is_some() && self.wits.proofs.curious()
+        self.wits.brain.is_some() && !self.wits.hidden && (self.wits.scene.field.is_some() || self.wits.scene.caret.is_some()) && self.wits.proofs.curious()
     }
     /// Misspelled words in that box; None if there is no telling.
     pub fn typos_in_sight(&self) -> Option<usize> {
@@ -1887,6 +1887,21 @@ mod tests {
             cheered |= m.doing() == "hop" && m.effects.iter().any(|e| matches!(e.fx, Fx::Confetti { .. }));
         }
         assert!(cheered && m.wits.brain.as_ref().unwrap().words.fixed == 42);
+    }
+    #[test]
+    fn a_page_will_do_as_well_as_a_box() {
+        let words = [word(700.0, 400.0, 64.0)];
+        let mut m = writer(&words);
+        keen(&mut m, true);
+        m.wits.scene.field = None;
+        let there = m.wits.scene.caret;
+        assert!(until_tapped(&mut m, &words, 40.0).is_some());
+        run_writer(&mut m, &words, 4.0);
+        assert!(there.unwrap().dist(m.body.pos) > 150.0 * m.body.s, "it stays where they write");
+        // With nothing being written there is nothing to look at.
+        m.wits.scene.caret = None;
+        m.person_typed();
+        assert!((0..600).all(|_| { m.tick(1.0 / 60.0, senses(v(1800.0, 100.0))); !m.wants_to_look_over() }));
     }
     #[test]
     fn a_name_is_pointed_out_once() {

@@ -161,6 +161,8 @@ struct Thing {
     frame: Rect,
     ours: bool,
     password: bool,
+    /// A whole page of something.
+    document: bool,
 }
 
 impl Eyes {
@@ -243,16 +245,16 @@ impl Eyes {
         let result = self.uia.method::<unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32>(12)(self.uia.raw(), self.wanted.raw(), &mut found);
         let it = Com::owned(result, found)?;
         let thing = describe(&it);
-        (thing.kind == Kind::Field && thing.frame.max.x > thing.frame.min.x && thing.frame.max.y > thing.frame.min.y).then_some((it, thing))
+        (thing.frame.max.x > thing.frame.min.x && thing.frame.max.y > thing.frame.min.y).then_some((it, thing))
     }
     unsafe fn focused_field(&self) -> Option<Rect> {
-        self.focused().map(|f| f.1.frame)
+        self.focused().map(|f| f.1).filter(|t| t.kind == Kind::Field).map(|t| t.frame)
     }
     /// The program marks misspelled words for screen readers. This asks where those marks are and,
     /// roughly, whether there is more than a word or two at all, but not for any text.
     unsafe fn proofread(&self) -> Option<Proof> {
         let (it, thing) = self.focused()?;
-        if thing.password || thing.ours {
+        if thing.password || thing.ours || !(thing.kind == Kind::Field || thing.document) {
             return None;
         }
         type As = unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> i32;
@@ -260,6 +262,17 @@ impl Eyes {
         let mut p = null_mut();
         let result = it.method::<As>(14)(it.raw(), UIA_TextPatternId, &IID_TEXT, &mut p);
         let text = Com::owned(result, p)?;
+        let mut p = null_mut();
+        let result = text.method::<Give>(5)(text.raw(), &mut p);
+        let caret = Com::owned(result, p).and_then(|list| {
+            let mut p = null_mut();
+            let result = list.method::<unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32>(4)(list.raw(), 0, &mut p);
+            Com::owned(result, p).map(Text)
+        });
+        // Word calls what is being written a page like any other, and only this tells it from one to read.
+        if thing.kind != Kind::Field && !caret.as_ref().is_some_and(|c| c.can_be_changed()) {
+            return None;
+        }
         let mut p = null_mut();
         let result = text.method::<Give>(7)(text.raw(), &mut p);
         let all = Text(Com::owned(result, p)?);
@@ -270,13 +283,6 @@ impl Eyes {
         proof.whole = all.walk(&all.start()?, TextUnit_Format, &mut found);
         if !proof.whole {
             // Too long to go through all of it, so around the text cursor, where they are at work.
-            let mut p = null_mut();
-            let result = text.method::<Give>(5)(text.raw(), &mut p);
-            let caret = Com::owned(result, p).and_then(|list| {
-                let mut p = null_mut();
-                let result = list.method::<unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32>(4)(list.raw(), 0, &mut p);
-                Com::owned(result, p).map(Text)
-            });
             if let Some(from) = caret {
                 found = search();
                 from.stretch(START, TextUnit_Format, -(PIECES as i32) / 4);
@@ -357,10 +363,21 @@ impl Text {
             }
         }
     }
+    /// Something about it, which is not what it says. Needs a `VariantClear`.
+    unsafe fn about(&self, attribute: i32) -> Variant {
+        let mut value = NOTHING;
+        self.0.method::<unsafe extern "system" fn(*mut c_void, i32, *mut Variant) -> i32>(9)(self.0.raw(), attribute, &mut value);
+        value
+    }
+    unsafe fn can_be_changed(&self) -> bool {
+        let mut value = self.about(UIA_IsReadOnlyAttributeId);
+        let can = value.kind == VT_BOOL && value.value[0] as u16 == 0;
+        VariantClear((&raw mut value).cast());
+        can
+    }
     /// None if some of it is and some is not.
     unsafe fn misspelled(&self, partly: *mut c_void) -> Option<bool> {
-        let mut value = NOTHING;
-        self.0.method::<unsafe extern "system" fn(*mut c_void, i32, *mut Variant) -> i32>(9)(self.0.raw(), UIA_AnnotationTypesAttributeId, &mut value);
+        let mut value = self.about(UIA_AnnotationTypesAttributeId);
         let wrong = AnnotationType_SpellingError;
         let answer = match value.kind {
             VT_I4 => Some(value.value[0] as i32 == wrong),
@@ -426,6 +443,7 @@ unsafe fn describe(t: &Com) -> Thing {
         frame: Rect { min: v(r.left as f32, r.top as f32), max: v(r.right as f32, r.bottom as f32) },
         ours: number(UIA_ProcessIdPropertyId) == GetCurrentProcessId() as i32,
         password: yes(UIA_IsPasswordPropertyId),
+        document: number(UIA_ControlTypePropertyId) == UIA_DocumentControlTypeId,
     }
 }
 
