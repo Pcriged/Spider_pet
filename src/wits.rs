@@ -3,7 +3,7 @@
 //! only where things are, what sort they are and how busy the person is.
 use crate::body::Stance;
 use crate::brain::{Brain, Input, MOVED, PETTED, SENT_AWAY, TREATED, WEB_SECS};
-use crate::diary::{CHECK, NAMES, NOTES, TAP, WEAVE};
+use crate::diary::{CHECK, CROSS, NAMES, NOTES, TAP, WEAVE};
 use crate::mind::{Act, Fx, Mind, Mood, Rect, Senses};
 use crate::scenery::{top_at, Window};
 use crate::spelling::{Outcome, Proof, Proofs, Reply};
@@ -84,6 +84,8 @@ pub enum Deed {
     Check { to: V, topic: Topic },
     /// Point out this misspelled word. Decided on the spot when there is one, like webs.
     Tap { to: V, word: Rect },
+    /// Cross its front legs at the pointer: stop. `told` if that was somebody else's idea.
+    Cross { to: V, told: bool },
 }
 /// A web it might spin.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,6 +113,7 @@ impl Deed {
             Deed::Weave { .. } => WEAVE,
             Deed::Check { .. } => CHECK,
             Deed::Tap { .. } => TAP,
+            Deed::Cross { .. } => CROSS,
         }
     }
     pub fn name(&self) -> &'static str {
@@ -206,6 +209,11 @@ pub struct Wits {
     web_doubts: f32,
     pub(crate) rounds: Rounds,
     pub(crate) proofs: Proofs,
+    /// Seconds since it last told them to stop, and before it thinks about that again.
+    since_cross: f32,
+    cross_doubts: f32,
+    /// How long they have been at the PC without a real break, as far as it has seen.
+    at_it: f32,
     /// Tricks somebody asked for that are still in the queue, whether it is at one now, and how
     /// long since the last was asked for.
     pub(crate) wanted: Vec<Act>,
@@ -215,6 +223,12 @@ pub struct Wits {
     head: usize,
     head_secs: f32,
     stroke: Stroke,
+}
+impl Wits {
+    /// Typing or dragging something this very moment.
+    pub(crate) fn hands_full(&self) -> bool {
+        self.since_key < 0.5 || self.scene.dragging
+    }
 }
 impl Default for Wits {
     fn default() -> Self {
@@ -245,6 +259,9 @@ impl Default for Wits {
             since_sent_away: 1e6,
             since_trip: 0.0,
             since_back: 1e6,
+            since_cross: 1e6,
+            cross_doubts: CROSS_DOUBT_SECS[1],
+            at_it: 0.0,
             was_away: false,
             since_torn: 1e6,
             cobweb: Cobweb::default(),
@@ -282,13 +299,17 @@ const TELL_APPS: usize = 8;
 const TELLING: usize = 1 + 2 * TOPICS.len() + 9 + TELL_APPS;
 const TAP_APPS: usize = 8;
 const TAPPING: usize = 15 + TAP_APPS;
+const CROSS_APPS: usize = 8;
+const CROSSING: usize = 15 + CROSS_APPS;
 /// The first of those about spinning a web, on for that and off for everything else.
 pub const WEB_INPUT: usize = 24 + APPS + 8 + KINDS + 9 + 17 + KINDS + 8 + PLACES + APP_KINDS + WEBS + TITLES + NOTES;
 /// The same for telling how the PC is doing.
 pub const TELL_INPUT: usize = WEB_INPUT + WEAVING;
 /// And for pointing out a misspelled word.
 pub const TAP_INPUT: usize = TELL_INPUT + TELLING;
-pub const INPUTS: usize = TAP_INPUT + TAPPING;
+/// And for telling them to stop.
+pub const CROSS_INPUT: usize = TAP_INPUT + TAPPING;
+pub const INPUTS: usize = CROSS_INPUT + CROSSING;
 
 /// Pointer distance, in body units, that counts as touching it.
 const TOUCH: f32 = 34.0;
@@ -310,6 +331,20 @@ const WEB_DOUBT_SECS: [f32; 2] = [40.0, 80.0];
 /// The same for a misspelled word, and how long after a key it may still be welcome.
 const WORD_DOUBT_SECS: [f32; 2] = [7.0, 15.0];
 const WORD_SECS: [f32; 2] = [1.1, 45.0];
+/// The same for telling them to stop, how long it leaves them alone once it has, and how long their hands
+/// have to be off the keys, and may be off everything, for it to be worth it.
+const CROSS_DOUBT_SECS: [f32; 2] = [40.0, 80.0];
+const CROSS_AGAIN_SECS: f32 = 900.0;
+/// That doubles every time it gets nothing for it, up to so many times.
+const CROSS_PATIENCE: u32 = 4;
+/// How much less it likes to right after it has, and seconds in which that goes down to a third. Said too
+/// often it means nothing.
+const CROSS_NAGGING: (f32, f32) = (0.3, 2400.0);
+const CROSS_SECS: [f32; 2] = [4.0, 60.0];
+/// Seconds off the PC that count as a break.
+const BREAK_SECS: f32 = 180.0;
+/// Even with no idea how it will be taken it does not come up to anyone's hand lightly.
+pub const CROSS_SHY: f32 = -0.07;
 /// Seconds without the person after which there is nobody to please.
 const ALONE_SECS: f32 = 90.0;
 
@@ -457,6 +492,43 @@ impl Mind {
         self.start_whim(Act::Tap { word, to });
         true
     }
+    /// Sometimes it thinks it is time they stopped. True if it is on its way to tell them.
+    fn feels_like_crossing(&mut self, senses: Senses) -> bool {
+        let w = &self.wits;
+        let busy = w.since_key < CROSS_SECS[0] || w.scene.microphone || w.scene.camera || w.scene.dragging || senses.fullscreen;
+        let stops = w.brain.as_ref().map(|b| b.stops).unwrap_or_default();
+        let again = CROSS_AGAIN_SECS * 2f32.powi(stops.in_vain.min(CROSS_PATIENCE) as i32);
+        if w.cross_doubts > 0.0 || w.since_cross < again || busy || self.staying > 0.0 || !senses.human || senses.untouched > CROSS_SECS[1] || self.over_buttons(self.body.pos) {
+            return false;
+        }
+        let to = self.at_the_hand(senses.pointer);
+        let (deed, sight) = (Deed::Cross { to, told: false }, self.glance(to));
+        let effort = EFFORT[0] + EFFORT[1] * (to.dist(self.body.pos) / (1500.0 * self.body.s)).min(1.0);
+        let mut hopes = self.hope(&deed, sight, senses);
+        if stops.felt == 0 {
+            // That they are nice to it otherwise says nothing about this.
+            hopes = hopes.min(CROSS_SHY);
+        }
+        let nagging = CROSS_NAGGING.0 * (-self.wits.since_cross / CROSS_NAGGING.1).exp();
+        // Against leaving them to it, which is worth nothing either way.
+        if hopes - effort - nagging + self.whim_of_the_moment() < self.whim_of_the_moment() {
+            self.wits.cross_doubts = self.rng.range(CROSS_DOUBT_SECS[0], CROSS_DOUBT_SECS[1]);
+            return false;
+        }
+        let x = self.describe(&deed, sight, senses);
+        self.wits.thought = Some(Thought { deed, onto: sight.kind, hopes, staying: 0.0, considered: 2 });
+        if let Some(brain) = &mut self.wits.brain {
+            brain.begin(x);
+            brain.diary.begin(CROSS, to);
+        }
+        self.wits.here = sight;
+        self.wits.since_trip = 0.0;
+        self.wits.since_cross = 0.0;
+        self.wits.musing = Musing::Rest(self.rng.range(2.0, 5.0));
+        self.quiet = 0.0;
+        self.start_whim(Act::Cross { to, tries: 0 });
+        true
+    }
     pub fn person_clicked(&mut self, at: V) {
         self.wits.clicks = (self.wits.clicks + 0.35).min(1.0);
         self.wits.clicked = Some(at);
@@ -507,7 +579,7 @@ impl Mind {
     /// what they like, just as if it had thought of it by itself.
     pub fn asked_for(&mut self) {
         let Some(act) = self.queue.back().filter(|_| self.wits.brain.is_some()) else { return };
-        if matches!(act, Act::Wave | Act::Hop | Act::Ride | Act::Hang { .. } | Act::CleanUp | Act::Weave | Act::Check { .. } | Act::Tap { .. }) {
+        if matches!(act, Act::Wave | Act::Hop | Act::Ride | Act::Hang { .. } | Act::CleanUp | Act::Weave | Act::Check { .. } | Act::Tap { .. } | Act::Cross { .. }) {
             self.wits.wanted.push(act.clone());
             self.wits.since_asked = 0.0;
             // Whatever is typed from now on is about what comes of this.
@@ -544,6 +616,7 @@ impl Mind {
             Act::CleanUp if self.own_web() => Deed::CleanUp,
             Act::Check { to, topic } => Deed::Check { to, topic },
             Act::Tap { word, to } => Deed::Tap { to, word },
+            Act::Cross { to, .. } => Deed::Cross { to, told: true },
             Act::Hang { window, along, length, .. } => {
                 let Some(w) = self.windows.iter().find(|w| w.id == window) else { return };
                 Deed::Hang { window, along, length, to: self.knot(w, along) + v(0.0, length * self.body.s) }
@@ -562,6 +635,9 @@ impl Mind {
             } else if deed.number() == TAP {
                 brain.points_out(&mut self.rng);
             }
+        }
+        if deed.number() == CROSS {
+            self.wits.since_cross = 0.0;
         }
         self.wits.asked = true;
         // Once it is done it waits a moment to see how that went down.
@@ -752,10 +828,14 @@ impl Mind {
         fade(&mut w.typed_lately, 12.0);
         fade(&mut w.clicks, 6.0);
         fade(&mut w.scrolling, 4.0);
-        for t in [&mut w.since_key, &mut w.since_first_key, &mut w.since_startled, &mut w.since_petted, &mut w.since_counted, &mut w.since_moved, &mut w.since_sent_away, &mut w.since_trip, &mut w.since_back, &mut w.since_torn, &mut w.since_asked, &mut w.scene.app_secs] {
+        for t in [&mut w.since_key, &mut w.since_first_key, &mut w.since_startled, &mut w.since_petted, &mut w.since_counted, &mut w.since_moved, &mut w.since_sent_away, &mut w.since_trip, &mut w.since_back, &mut w.since_torn, &mut w.since_asked, &mut w.since_cross, &mut w.at_it, &mut w.scene.app_secs] {
             *t += dt;
         }
         w.web_doubts -= dt;
+        w.cross_doubts -= dt;
+        if senses.away > BREAK_SECS {
+            w.at_it = 0.0;
+        }
         w.rounds.tick(dt);
         if senses.away > 60.0 {
             w.was_away = true;
@@ -912,6 +992,9 @@ impl Mind {
 
     /// Thinks of things to do, and asks what is at the most tempting spots.
     fn consider(&mut self, senses: Senses) {
+        if self.feels_like_crossing(senses) {
+            return;
+        }
         self.wits.cobweb = self.look_at_web(senses.pointer);
         let mut deeds = vec![Deed::Stay, Deed::Wave, Deed::Hop];
         deeds.extend(self.something_to_tell(senses));
@@ -1088,7 +1171,7 @@ impl Mind {
             Deed::CleanUp => {}
             Deed::Check { to, topic } => self.start_whim(Act::Check { to, topic }),
             // Decided elsewhere.
-            Deed::Weave { .. } | Deed::Tap { .. } => {}
+            Deed::Weave { .. } | Deed::Tap { .. } | Deed::Cross { .. } => {}
             Deed::Hang { window, along, length, .. } => {
                 self.wits.since_trip = 0.0;
                 let secs = self.rng.range(6.0, 11.0);
@@ -1103,7 +1186,7 @@ impl Mind {
     /// Where a deed would put it.
     fn bound_for(&self, deed: &Deed) -> V {
         match deed {
-            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } | Deed::Tap { to, .. } => *to,
+            Deed::Go { to, .. } | Deed::Hang { to, .. } | Deed::Weave { to, .. } | Deed::Check { to, .. } | Deed::Tap { to, .. } | Deed::Cross { to, .. } => *to,
             Deed::CleanUp => self.web.as_ref().map_or(self.body.pos, |w| w.hub),
             _ => self.body.pos,
         }
@@ -1116,6 +1199,9 @@ impl Mind {
         }
         if let Deed::Tap { to, word } = deed {
             return self.describe_tap(*to, word, senses);
+        }
+        if let Deed::Cross { told, .. } = deed {
+            return self.describe_cross(*told, senses);
         }
         let (s, w, scene) = (self.body.s, &self.wits, &self.wits.scene);
         let (here, pointer) = (self.body.pos, senses.pointer);
@@ -1276,7 +1362,35 @@ impl Mind {
         p.put(turn.cos());
         p.yes(scene.weekend);
         p.one_of(mix(scene.app, 500) as usize % TAP_APPS, TAP_APPS);
-        debug_assert_eq!(p.n, INPUTS);
+        debug_assert_eq!(p.n, CROSS_INPUT);
+        p.x
+    }
+    /// And for telling them to stop: what they are up to, and for how long.
+    fn describe_cross(&self, told: bool, senses: Senses) -> Input {
+        let (w, scene) = (&self.wits, &self.wits.scene);
+        let turn = scene.hour / 24.0 * std::f32::consts::TAU;
+        let mut p = Pen { x: [0; INPUTS], n: CROSS_INPUT };
+        p.yes(true);
+        p.put((-w.since_cross / 1800.0).exp());
+        p.put(log(w.at_it, 10_800.0));
+        p.put(log(w.since_key, 600.0));
+        p.put(w.scrolling);
+        p.put(w.clicks);
+        p.put(log(w.pointer_speed, 1500.0));
+        p.put(log(senses.untouched, CROSS_SECS[1]));
+        p.put((-w.since_moved / 300.0).exp());
+        p.put(turn.sin());
+        p.put(turn.cos());
+        p.yes(scene.weekend);
+        // Whoever asks has just turned to a terminal for that. What comes of it is no matter of that
+        // program but goes for all of them.
+        if !told {
+            p.yes(self.windows.iter().find(|w| !w.covered).is_some_and(|w| w.filled));
+            p.yes(scene.over_text);
+            p.put(log(scene.app_secs, 3600.0));
+            p.one_of(mix(scene.app, 600) as usize % CROSS_APPS, CROSS_APPS);
+            debug_assert_eq!(p.n, INPUTS);
+        }
         p.x
     }
     /// The same for spinning a web. How long that will stay up has nothing to do with how welcome it is
@@ -1330,7 +1444,7 @@ impl Mind {
 mod tests {
     use super::*;
     use crate::nursery::{spider, SCREEN};
-    use crate::brain::HEADS;
+    use crate::brain::{Stops, HEADS};
     use crate::vec2::Rng;
     use crate::vitals::Vitals;
 
@@ -2121,6 +2235,110 @@ mod tests {
         }).count();
         let (liked, minded) = (tapped(true), tapped(false));
         assert!(liked >= 10 && minded <= 3, "{liked} and {minded} of 12");
+    }
+    /// Whether it comes to tell them to stop within a while of them clicking about, if `pointer` is where
+    /// they are at it.
+    fn stops_them(m: &mut Mind, secs: f32, each: impl Fn(&mut Mind)) -> bool {
+        m.wits.cross_doubts = 0.0;
+        (0..(secs * 60.0) as i32).any(|_| {
+            each(m);
+            m.tick(1.0 / 60.0, senses(v(1300.0, 300.0)));
+            m.doing() == "cross"
+        })
+    }
+    /// Asked for it so many times, and treated for it or carried off.
+    fn trained(seed: u32, times: usize, nice: bool) -> Mind {
+        let mut m = thinker();
+        m.rng = Rng::new(seed);
+        let far = senses(v(1300.0, 300.0));
+        for _ in 0..times {
+            m.stop();
+            m.say_stop(far.pointer);
+            m.asked_for();
+            (0..60 * 4).for_each(|_| m.tick(1.0 / 60.0, far));
+            if nice {
+                m.treat();
+            } else {
+                m.pick_up(m.body.pos);
+                m.carry_to(v(300.0, 900.0));
+                m.put_down(SCREEN);
+            }
+            (m.fly, m.staying) = (None, 0.0);
+            m.close_the_day();
+            let (brain, rng) = (m.wits.brain.as_mut().unwrap(), &mut m.rng);
+            while brain.learn(rng) {}
+        }
+        m
+    }
+    #[test]
+    fn being_asked_to_say_stop_and_rewarded_makes_a_habit_of_it() {
+        let of_16 = |times, nice| {
+            (0..16).filter(|i| {
+                let mut m = trained(300 + i, times, nice);
+                assert_eq!(m.wits.brain.as_ref().unwrap().stops, Stops { felt: times as u32, ignored: 0, in_vain: if nice { 0 } else { times as u32 } });
+                m.wits.since_cross = 1e5;
+                stops_them(&mut m, 60.0, |_| {})
+            }).count()
+        };
+        let got = [of_16(0, true), of_16(3, true), of_16(8, true), of_16(8, false)];
+        println!("{got:?}");
+        assert!(got[0] <= 2 && got[2] >= 14 && got[2] >= got[1] && got[3] <= 1, "{got:?}");
+    }
+    #[test]
+    fn it_only_says_stop_when_that_makes_sense() {
+        let keen = || {
+            let mut m = trained(9, 10, true);
+            m.wits.since_cross = 1e5;
+            m
+        };
+        assert!(stops_them(&mut keen(), 60.0, |_| {}));
+        for each in [
+            (|m| m.wits.scene.microphone = true) as fn(&mut Mind),
+            |m| m.staying = 100.0,
+            |m| m.wits.since_key = 1.0,
+            |m| m.wits.scene.dragging = true,
+            |m| m.wits.since_cross = 100.0,
+        ] {
+            assert!(!stops_them(&mut keen(), 60.0, each));
+        }
+        // Once done it leaves them alone for a while, and it breaks off for someone who starts to type.
+        let mut m = keen();
+        assert!(stops_them(&mut m, 60.0, |_| {}));
+        assert_eq!(m.wits.thought.unwrap().deed.name(), "cross");
+        m.person_typed();
+        m.tick(1.0 / 60.0, senses(v(1300.0, 300.0)));
+        assert_ne!(m.doing(), "cross");
+        assert!(!stops_them(&mut m, 300.0, |_| {}));
+    }
+    #[test]
+    fn it_gives_up_saying_stop_to_someone_who_does_not() {
+        let mut m = trained(9, 10, true);
+        m.wits.since_cross = 1e5;
+        let mut waits = vec![];
+        while waits.len() < CROSS_PATIENCE as usize {
+            m.wits.since_cross += 60.0;
+            if stops_them(&mut m, 3.0, |_| {}) {
+                m.stop();
+                m.close_the_day();
+                waits.push(m.wits.brain.as_ref().unwrap().stops.in_vain);
+                m.wits.since_cross = CROSS_AGAIN_SECS * 2f32.powi(waits.len() as i32 - 1) + 10.0;
+                assert!(!stops_them(&mut m, 60.0, |_| {}), "not for longer than the last time");
+            }
+        }
+        assert_eq!(waits, [1, 2, 3, 4]);
+    }
+    #[test]
+    fn saying_stop_has_nothing_to_do_with_anything_else() {
+        let mut m = thinker();
+        let there = senses(v(200.0, 200.0));
+        m.wits.at_it = 5000.0;
+        for deed in [Deed::Stay, Deed::Wave, Deed::Go { to: v(50.0, 50.0), pace: Pace::Dash }, Deed::Tap { to: v(650.0, 470.0), word: word(700.0, 400.0, 64.0) }] {
+            assert!(m.describe(&deed, Sight::default(), there)[CROSS_INPUT..].iter().all(|x| *x == 0));
+        }
+        let x = |told| m.describe(&Deed::Cross { to: v(300.0, 300.0), told }, Sight::default(), there);
+        assert!([true, false].iter().all(|told| x(*told)[..CROSS_INPUT].iter().all(|x| *x == 0) && x(*told)[CROSS_INPUT] == 127));
+        assert!(x(true)[CROSS_INPUT + 12..].iter().all(|x| *x == 0), "a terminal says nothing");
+        assert!(x(false)[CROSS_INPUT + 15..].iter().filter(|x| **x != 0).count() == 1);
     }
     #[test]
     fn pointing_out_words_has_nothing_to_do_with_anything_else() {

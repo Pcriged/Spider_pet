@@ -42,6 +42,7 @@ const HELP: &str = r#"Talk to the desktop spider.
   spider profile new                  start over with nothing but instincts, and see what becomes of it
   spider profile delete <name>
   spider forget                       lose all it has learned about you
+  spider cross                        stop! It comes to the pointer and crosses its front legs there
   spider climb | hang | fly | wave | hop | home | sleep | stop
   spider start | quit | status
 
@@ -289,7 +290,7 @@ fn understand(words: &[&str]) -> Option<Value> {
             Some(about) if words.len() == 2 => json!({"do": "check", "about": about}),
             _ => return None,
         },
-        plain @ ("web" | "climb" | "hang" | "fly" | "treat" | "wave" | "hop" | "home" | "sleep" | "stop" | "forget" | "quit") if words.len() == 1 => json!({"do": plain}),
+        plain @ ("web" | "climb" | "hang" | "fly" | "treat" | "wave" | "hop" | "cross" | "home" | "sleep" | "stop" | "forget" | "quit") if words.len() == 1 => json!({"do": plain}),
         _ => return None,
     })
 }
@@ -498,6 +499,7 @@ mod tests {
         assert_eq!(t("stalk off"), Some(json!({"do": "stalk", "on": false})));
         assert_eq!(t("think off"), Some(json!({"do": "set", "think": false})));
         assert_eq!(t("treat"), Some(json!({"do": "treat"})));
+        assert_eq!(t("cross"), Some(json!({"do": "cross"})));
         assert_eq!(t("tap Save as"), Some(json!({"do": "tap", "name": "Save as"})));
         assert_eq!(t("tap Save as --in My Word"), Some(json!({"do": "tap", "name": "Save as", "window": "My Word"})));
         assert!(t("tap").is_none() && t("tap --in Word").is_none() && t("tap Save --in").is_none());

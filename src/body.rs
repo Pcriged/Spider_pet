@@ -19,6 +19,8 @@ pub struct Leg {
     swing: Option<f32>,
     /// Set while the foot is being used as a hand: where it goes, in screen pixels.
     pub hand: Option<V>,
+    /// How far the elbow sticks out while it is one, more than it would anyway.
+    pub elbow: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +98,7 @@ impl Body {
     }
     pub fn free_hands(&mut self) {
         for leg in &mut self.legs {
+            leg.elbow = 0.0;
             if leg.hand.take().is_some() {
                 leg.swing_from = leg.foot;
                 leg.swing = Some(0.0);

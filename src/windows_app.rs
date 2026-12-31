@@ -715,6 +715,7 @@ impl Creature {
                 "since_response": b.diary.ignored(),
                 "webs": {"ended": b.webs.spun, "broken_within_2_min": b.webs.broken, "up_5_min_or_more": b.webs.lasted, "average_secs": (b.webs.secs / b.webs.spun.max(1) as f32).round(), "longest_secs": b.webs.longest.round(), "last_secs": b.webs.last.round()},
                 "words": {"fixed": b.words.fixed, "left": b.words.left},
+                "stops": {"felt": b.stops.felt, "ignored": b.stops.ignored},
             })),
             "job": m.job.as_ref().map(|j| serde_json::json!({"label": j.label, "value": j.value})),
         })
@@ -916,7 +917,7 @@ impl Terrarium {
             }
             return true;
         }
-        let trick = matches!(order, Order::Act(Act::Wave | Act::Hop | Act::Weave) | Order::Climb { .. } | Order::Hang { .. } | Order::Check { .. } | Order::CleanUp);
+        let trick = matches!(order, Order::Act(Act::Wave | Act::Hop | Act::Weave) | Order::Climb { .. } | Order::Hang { .. } | Order::Check { .. } | Order::Cross | Order::CleanUp);
         match order {
             Order::Act(a) => c.mind.push(a),
             Order::Stop => c.mind.stop(),
@@ -974,6 +975,7 @@ impl Terrarium {
                     c.mind.push(Act::Say { text: text.into(), secs: 3.0 });
                 }
             }
+            Order::Cross => c.mind.say_stop(cursor()),
             Order::Fly => c.mind.release_fly(),
             Order::Treat => c.mind.treat(),
             Order::Feel(health) => self.pretending = Some((health, 30.0)),

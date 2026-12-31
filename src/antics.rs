@@ -26,6 +26,11 @@ const HELPING_SECS: f32 = 1.6;
 /// How long what it says about the PC can be read.
 const TELLING_SECS: f32 = 4.5;
 
+/// How far from the pointer it stands when it means whoever moves that, in body units.
+const AT_HAND: f32 = 57.0;
+/// Which way the arrow of the pointer lies from its tip.
+const ARROW: V = v(0.5, 0.86);
+
 impl Mind {
     pub(crate) fn show_health(&mut self, dt: f32) {
         let s = self.body.s;
@@ -194,6 +199,72 @@ impl Mind {
                     }
                 }
             }
+        }
+    }
+    /// Somebody wants it to tell them to stop.
+    pub fn say_stop(&mut self, pointer: V) {
+        let to = self.at_the_hand(pointer);
+        self.push(Act::Cross { to, tries: 0 });
+    }
+    /// So near the pointer that its front legs cross right at the tip, but with its body, which catches the
+    /// mouse, clear of it. Not where the arrow would hide them, if there is room elsewhere, nor on what is
+    /// being written.
+    pub(crate) fn at_the_hand(&self, pointer: V) -> V {
+        let s = self.body.s;
+        let screen = self.screen_at(pointer);
+        let way = (self.body.pos - pointer).norm_or(v(0.0, 1.0));
+        let cost = |at: V| {
+            let no_go = screen.clamp(at, 30.0 * s) != at || self.over_buttons(at);
+            let caret = self.wits.scene.caret.map_or(0.0, |c| (1.6 - c.dist(at) / (34.0 * s)).clamp(0.0, 1.0));
+            let d = (at - pointer).norm_or(ARROW);
+            let hidden = ((d.x * ARROW.x + d.y * ARROW.y - 0.4) * 2.0).clamp(0.0, 1.0);
+            9.0 * no_go as u8 as f32 + 3.0 * caret + hidden + 0.001 * at.dist(self.body.pos) / s
+        };
+        let spots = [0.0, 0.6, -0.6, 1.2, -1.2, 1.9, -1.9, 2.6, -2.6].map(|turn| pointer + way.rot(turn) * (AT_HAND * s));
+        spots.into_iter().min_by(|a, b| cost(*a).total_cmp(&cost(*b))).map_or(pointer, |at| screen.clamp(at, 30.0 * s))
+    }
+    /// Front legs up and apart, down into a cross, and once more for those who did not get it.
+    pub(crate) fn cross(&mut self, to: V, tries: u8, dt: f32, pointer: V) {
+        let s = self.body.s;
+        if self.beats == 0 {
+            // They have something better to do than look at it.
+            if self.whim && self.wits.hands_full() {
+                return self.finish();
+            }
+            if !self.travel_to(to, dt) {
+                return;
+            }
+            if tries < 3 && (pointer.dist(self.body.pos) - AT_HAND * s).abs() > 25.0 * s {
+                self.now = Some(Act::Cross { to: self.at_the_hand(pointer), tries: tries + 1 });
+                return;
+            }
+            (self.beats, self.clock) = (1, 0.0);
+        }
+        self.body.vel = V::default();
+        let facing = self.body.turn_to((pointer - self.body.pos).angle(), 14.0, dt);
+        if self.beats == 1 {
+            if !facing && self.clock < 0.6 {
+                return;
+            }
+            (self.beats, self.clock) = (2, 0.0);
+        }
+        // How far crossed: 0 is up and apart. It comes down fast and goes up at leisure.
+        let t = self.clock;
+        let crossed = if t < 0.22 { 0.0 } else if t < 0.32 { (t - 0.22) / 0.1 } else if t < 0.75 { 1.0 } else if t < 0.95 { 1.0 - 0.8 * (t - 0.75) / 0.2 } else if t < 1.05 { 0.2 + 0.8 * (t - 0.95) / 0.1 } else { 1.0 };
+        for leg in [0, 4] {
+            let out = crate::body::side(leg);
+            let (apart, over) = (v(50.0, 27.0 * out), v(56.0, -15.0 * out));
+            let foot = self.body.world(apart.lerp(over, crossed));
+            // With the elbows out they meet in front of its face, not under its chin.
+            (self.body.legs[leg].hand, self.body.legs[leg].elbow) = (Some(foot), 13.0 * crossed);
+        }
+        let landed = |at: f32| t >= at && t - dt < at;
+        if landed(0.32) || landed(1.05) {
+            let at = self.body.world(v(45.0, 0.0));
+            self.emit(Fx::Halt { at }, 0.7);
+        }
+        if t > 2.9 {
+            self.finish();
         }
     }
     /// Somebody wants to know where this is.
@@ -922,6 +993,63 @@ mod tests {
         m.weave_after = None;
         m.windows = windows;
         m
+    }
+
+    /// Where its front feet are, and whether they are on the wrong sides.
+    fn hands(m: &Mind) -> ([V; 2], bool) {
+        let feet = [0, 4].map(|i| m.body.legs[i].foot);
+        let along = V::from_angle(m.body.heading).perp();
+        let across = |p: V| (p.x - m.body.pos.x) * along.x + (p.y - m.body.pos.y) * along.y;
+        (feet, across(feet[0]) < -5.0 * m.body.s && across(feet[1]) > 5.0 * m.body.s)
+    }
+    #[test]
+    fn stop_is_two_crossed_legs_right_at_the_pointer() {
+        for (i, hand) in [v(300.0, 900.0), v(1500.0, 200.0), v(960.0, 560.0), v(4.0, 4.0), v(1915.0, 1135.0)].into_iter().enumerate() {
+            let mut m = on(vec![window(1, 300.0, 200.0, 900.0, 600.0)], 7 + i as u32);
+            m.body.pos = v(960.0, 700.0);
+            m.say_stop(hand);
+            let there = Senses { pointer: hand, ..senses(None) };
+            let (mut crossed, mut signs) = (0, 0);
+            for _ in 0..60 * 12 {
+                m.tick(1.0 / 60.0, there);
+                signs += m.effects.iter().any(|e| matches!(e.fx, Fx::Halt { .. }) && e.age == 0.0) as i32;
+                if m.doing() == "cross" && hands(&m).1 {
+                    crossed += 1;
+                    let (feet, s) = (hands(&m).0, m.body.s);
+                    assert!(feet.iter().all(|f| f.dist(hand) < 34.0 * s), "{feet:?} is not at {hand:?}");
+                    assert!(m.body.pos.dist(hand) > crate::carry::GRASP * s + 5.0, "it would catch their clicks");
+                }
+            }
+            assert!(crossed > 90 && m.doing() != "cross", "for a good while, and then it is over: {crossed}");
+            assert!(m.body.legs.iter().all(|l| l.hand.is_none() && l.elbow == 0.0));
+            assert!(signs >= 2, "{signs}");
+        }
+    }
+    #[test]
+    fn it_goes_after_a_pointer_that_moves_on_but_not_for_ever() {
+        let mut m = on(vec![], 3);
+        m.body.pos = v(960.0, 700.0);
+        m.say_stop(v(300.0, 300.0));
+        let run = |m: &mut Mind, hand: &dyn Fn(f32) -> V| {
+            (0..60 * 20).find_map(|i| {
+                let at = hand(i as f32 / 60.0);
+                m.tick(1.0 / 60.0, Senses { pointer: at, ..senses(None) });
+                (m.body.legs[0].hand.is_some()).then_some(m.body.pos.dist(at) / m.body.s)
+            })
+        };
+        let gap = run(&mut m, &|t| if t < 0.25 { v(300.0, 300.0) } else { v(1200.0, 420.0) }).unwrap();
+        assert!((gap - AT_HAND).abs() < 26.0, "{gap}");
+        let mut m = on(vec![], 3);
+        m.say_stop(v(300.0, 300.0));
+        assert!(run(&mut m, &|t| v(900.0 + 700.0 * (t * 3.0).sin(), 500.0 + 300.0 * (t * 2.0).cos())).is_some(), "it does it where it is then");
+    }
+    #[test]
+    fn the_arrow_does_not_hide_its_legs() {
+        let mut m = on(vec![], 3);
+        // Straight below right, which is where it lives.
+        m.body.pos = v(1500.0, 1000.0);
+        let at = m.at_the_hand(v(1000.0, 400.0)) - v(1000.0, 400.0);
+        assert!(at.norm_or(ARROW).dist(ARROW) > 0.9 && (at.len() - AT_HAND * m.body.s).abs() < 0.1, "{at:?}");
     }
 
     #[test]

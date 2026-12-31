@@ -9,7 +9,7 @@
 use crate::diary::{Diary, TAP, WEAVE};
 use crate::vec2::Rng;
 use crate::spelling::Outcome;
-use crate::wits::{INPUTS, TAP_INPUT, WEB_INPUT};
+use crate::wits::{CROSS_INPUT, INPUTS, TAP_INPUT, WEB_INPUT};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -66,7 +66,7 @@ const HOMEWORK: [f32; 2] = [1.0, 60.0];
 /// Lessons it takes to trust its own experience as much as its instincts, which is some four
 /// hours of company. Before that, a handful of chance events would only confuse it.
 const GROWN_UP: f32 = 1500.0;
-/// The same for webs and for words it points out, which are few, but each of them says plainly how it
+/// The same for webs, for words it points out and for telling them to stop, which are few, but each of them says plainly how it
 /// fared.
 const FEW_WILL_DO: f32 = 6.0;
 /// How strongly it is drawn back to what it was born with, so a few odd days do not undo everything.
@@ -107,6 +107,11 @@ impl Net {
             *x = rng.range(-0.15, 0.15);
         }
         Net { w }
+    }
+    /// Expects this, neither more nor less, of anything that has nothing but this input about it.
+    pub fn take_a_view(&mut self, input: usize, worth: f32) {
+        let otherwise = self.guess(&[0; INPUTS]);
+        self.w[HIDDEN * INPUTS + 2 * HIDDEN + input] = worth - otherwise;
     }
     /// Has no opinion any more on the inputs from this one on.
     pub fn forget_from(&mut self, input: usize) {
@@ -272,6 +277,15 @@ pub struct Words {
     pub lately: f32,
 }
 
+/// How they took being told to stop.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Stops {
+    pub ignored: u32,
+    pub felt: u32,
+    /// For nothing or worse, since they last liked it.
+    pub in_vain: u32,
+}
+
 #[derive(Clone)]
 pub struct Brain {
     born: Vec<Net>,
@@ -286,6 +300,7 @@ pub struct Brain {
     awaited: [Option<Recent>; 2],
     pub webs: Webs,
     pub words: Words,
+    pub stops: Stops,
     /// Batches still to go through.
     homework: u32,
     turn: usize,
@@ -325,6 +340,7 @@ impl Brain {
             awaited: [None, None],
             webs: Webs::default(),
             words: Words::default(),
+            stops: Stops::default(),
             homework: 0,
             turn: 0,
             tally: Tally::default(),
@@ -496,6 +512,11 @@ impl Brain {
         } else {
             shelf[self.next[telling]] = lesson;
         }
+        if r.x[CROSS_INPUT] != 0 {
+            let s = &mut self.stops;
+            *[&mut s.ignored, &mut s.felt][telling] += 1;
+            s.in_vain = if r.felt > 0.02 { 0 } else { s.in_vain + 1 };
+        }
         self.next[telling] = (self.next[telling] + 1) % KEPT[telling];
         self.seen[telling] += 1.0;
         if self.seen[0] > 20000.0 {
@@ -532,6 +553,8 @@ impl Brain {
                 (self.webs.spun as f32, FEW_WILL_DO)
             } else if l.x[TAP_INPUT] != 0 {
                 ((self.words.fixed + self.words.left) as f32, FEW_WILL_DO)
+            } else if l.x[CROSS_INPUT] != 0 {
+                ((self.stops.ignored + self.stops.felt) as f32, FEW_WILL_DO)
             } else {
                 (all, GROWN_UP)
             };
@@ -601,6 +624,9 @@ impl Brain {
         out.extend(w.fixed.to_le_bytes());
         out.extend(w.left.to_le_bytes());
         out.extend(w.lately.to_le_bytes());
+        // And one from before it could tell anybody to stop here.
+        let s = &self.stops;
+        out.extend([s.ignored, s.felt, s.in_vain].iter().flat_map(|n| n.to_le_bytes()));
         out
     }
     pub fn save(&mut self, file: &Path) -> std::io::Result<()> {
@@ -651,6 +677,7 @@ impl Brain {
             brain.diary = diary;
             brain.webs = Webs::read(&mut r).unwrap_or_default();
             brain.words = Words::read(&mut r).unwrap_or_default();
+            brain.stops = Stops::read(&mut r).unwrap_or_default();
         }
         if grown {
             // There are instincts about more things now than it was born with. It starts from those, and
@@ -667,6 +694,12 @@ impl Brain {
 impl Webs {
     fn read(r: &mut Reader) -> Option<Self> {
         Some(Webs { spun: r.u32()?, broken: r.u32()?, lasted: r.u32()?, secs: r.f32()?, longest: r.f32()?, last: r.f32()?, lately: r.f32()?.clamp(-1.0, 1.0) })
+    }
+}
+
+impl Stops {
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(Stops { ignored: r.u32()?, felt: r.u32()?, in_vain: r.u32()? })
     }
 }
 
@@ -972,6 +1005,7 @@ mod tests {
         b.web_ended(77.0, true, &mut rng);
         b.word_fared(Outcome::Fixed, &mut rng);
         b.close_the_day(&mut rng);
+        b.stops = Stops { ignored: 4, felt: 3, in_vain: 2 };
         for _ in 0..50 {
             b.learn(&mut rng);
         }
@@ -984,22 +1018,26 @@ mod tests {
         let deeds = |b: &Brain| b.diary.latest().map(|p| (p.deed, p.felt)).collect::<Vec<_>>();
         assert_eq!((deeds(&again), deeds(&again).len()), (deeds(&b), 4));
         assert_eq!((again.webs, again.webs.last), (b.webs, 77.0));
-        assert_eq!((again.words, again.words.fixed), (b.words, 1));
+        assert_eq!((again.words, again.words.fixed, again.stops), (b.words, 1, Stops { ignored: 4, felt: 3, in_vain: 2 }));
         let whole = std::fs::read(&file).unwrap();
         b.feel(TREATED);
         assert!(b.changed, "worth keeping, even if there was nothing it was for");
         let mut diary = vec![];
         b.diary.write(&mut diary, 0);
-        // Written before it knew about misspelled words, before it kept count of its webs, before there was
+        // Written before it could tell anybody to stop, before it knew about misspelled words, before it kept count of its webs, before there was
         // a diary, and before there were treats.
-        const WORDS: usize = 3 * 4;
+        const STOPS: usize = 3 * 4;
+        const WORDS: usize = STOPS + 3 * 4;
         const WEBS: usize = WORDS + 7 * 4;
         for (less, treated, past, webs) in [(WORDS, b.tally.treated, 4, b.webs), (WEBS, b.tally.treated, 4, Webs::default()), (WEBS + diary.len(), b.tally.treated, 0, Webs::default()), (WEBS + diary.len() + 4, 0, 0, Webs::default())] {
             std::fs::write(&file, &whole[..whole.len() - less]).unwrap();
             let old = Brain::load(&file);
             assert_eq!((old.tally, old.lessons()), (Tally { treated, ..b.tally }, b.lessons()));
-            assert_eq!((old.diary.latest().count(), old.webs, old.words), (past, webs, Words::default()));
+            assert_eq!((old.diary.latest().count(), old.webs, old.words, old.stops), (past, webs, Words::default(), Stops::default()));
         }
+        std::fs::write(&file, &whole[..whole.len() - STOPS]).unwrap();
+        let old = Brain::load(&file);
+        assert_eq!((old.tally, old.words, old.stops), (b.tally, b.words, Stops::default()));
         for damaged in [&whole[..whole.len() / 2], &whole[..10], b"nonsense".as_slice()] {
             std::fs::write(&file, damaged).unwrap();
             assert_eq!(Brain::load(&file).tally, Tally::default());

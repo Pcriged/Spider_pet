@@ -47,6 +47,8 @@ pub enum Order {
     Hang { window: Option<String> },
     /// Tell how the PC is doing.
     Check { about: Option<Topic> },
+    /// Come to the pointer and cross its front legs there.
+    Cross,
     Fly,
     /// A fly as a reward.
     Treat,
@@ -189,7 +191,7 @@ pub fn help() -> Value {
             {"do": "scroll", "at": [800, 450], "down": 3},
             {"do": "drag", "from": [100, 100], "to": [500, 300]},
             {"do": "say", "text": "Opening settings", "secs": 3},
-            {"do": "wave"}, {"do": "hop"}, {"do": "drop", "to": [800, 450]}, {"do": "home"}, {"do": "sleep"}, {"do": "stop"},
+            {"do": "wave"}, {"do": "hop"}, {"do": "cross"}, {"do": "drop", "to": [800, 450]}, {"do": "home"}, {"do": "sleep"}, {"do": "stop"},
             {"do": "web"}, {"do": "drop_web"},
             {"do": "write", "text": "SOME PIG"}, {"do": "write", "text": "back in 5", "secs": 300, "speed": 2.5}, {"do": "clean"},
             {"do": "stalk", "on": true},
@@ -308,6 +310,7 @@ fn understand(c: Command, screen: V) -> Result<Order, String> {
         "hatch" => return Ok(Order::Hatch { accent: c.accent.clone() }),
         "leave" => return Ok(Order::Leave),
         "climb" => return Ok(Order::Climb { window: c.window.clone().filter(|w| !w.trim().is_empty()) }),
+        "cross" => return Ok(Order::Cross),
         "hang" => return Ok(Order::Hang { window: c.window.clone().filter(|w| !w.trim().is_empty()) }),
         "check" => return Ok(Order::Check {
             about: match c.about.as_deref().filter(|w| !w.trim().is_empty()) {

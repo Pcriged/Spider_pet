@@ -198,7 +198,7 @@ impl Painter {
     pub fn paint(&self, pm: &mut Pixmap, mind: &Mind, screen: Rect) {
         pm.fill(Color::TRANSPARENT);
         let sheet = &mut Sheet { pm, origin: Self::origin(mind) };
-        for e in mind.effects.iter().filter(|e| matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Here { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
+        for e in mind.effects.iter().filter(|e| matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Here { .. } | Fx::Halt { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
             self.effect(sheet, e, mind.body.s);
         }
         if let Some(page) = &mind.page {
@@ -209,7 +209,7 @@ impl Painter {
             self.sack(sheet, mind);
         }
         self.spider(sheet, mind);
-        for e in mind.effects.iter().filter(|e| !matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Here { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
+        for e in mind.effects.iter().filter(|e| !matches!(e.fx, Fx::Ripple { .. } | Fx::Squiggle { .. } | Fx::Here { .. } | Fx::Halt { .. } | Fx::Dust { .. } | Fx::Chevron { .. })) {
             self.effect(sheet, e, mind.body.s);
         }
         if let Some((text, left)) = &mind.bubble {
@@ -666,7 +666,7 @@ impl Painter {
         let slack = (full * full - span.len().min(full) * span.len().min(full)).sqrt() * 0.36;
         // Front knees bow forward, back knees bow backward.
         let bow = if i % 4 < 2 { -side(i) } else { side(i) };
-        let out = span.norm_or(v(1.0, 0.0)).perp() * (bow * slack * if i % 4 == 0 { -0.55 } else { 1.0 });
+        let out = span.norm_or(v(1.0, 0.0)).perp() * (bow * slack * if i % 4 == 0 { -0.55 } else { 1.0 } + side(i) * leg.elbow * s);
         let knee = hip + span * 0.36 + out + v(0.0, -2.0 * s);
         let ankle = hip + span * 0.74 + out * 0.55;
         let (look, coat) = (&self.style, self.style.coat());
@@ -694,6 +694,15 @@ impl Painter {
                 sheet.ring(*at, (4.0 + 24.0 * out) * s, 5.0 * fade * s + 0.6, &solid([20, 20, 26], fade * 0.35));
                 sheet.ring(*at, (4.0 + 24.0 * out) * s, 3.2 * fade * s + 0.4, &solid(c, fade));
                 sheet.dot(*at, 5.0 * fade * s, &solid(c, fade * 0.8));
+            }
+            Fx::Halt { at } => {
+                // Short strokes all around where its legs met.
+                for i in 0..8 {
+                    let d = V::from_angle((i as f32 + 0.5) * std::f32::consts::FRAC_PI_4);
+                    let (from, to) = (*at + d * ((20.0 + 8.0 * out) * s), *at + d * ((25.0 + 14.0 * out) * s));
+                    sheet.line(&[from, to], 4.6 * s, &solid([20, 20, 26], fade * 0.3));
+                    sheet.line(&[from, to], 2.6 * s, &solid([240, 72, 72], (fade * 1.6).min(1.0)));
+                }
             }
             Fx::Here { at } => {
                 for (from, to) in [(6.0, 26.0), (2.0, 15.0)] {

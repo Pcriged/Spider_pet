@@ -65,6 +65,9 @@ pub enum Act {
     Tap { word: Rect, to: V },
     /// Go there and tap on this thing, for somebody who wants to know where it is.
     Show { thing: Rect, to: V },
+    /// Go there, next to the pointer, and cross its front legs at it: stop. If the pointer has moved on by
+    /// then it goes after it, but not for ever.
+    Cross { to: V, tries: u8 },
     /// Go there because it wants to.
     Wander { to: V, pace: Pace },
     /// In a person's hand until `Mind::put_down`.
@@ -81,6 +84,8 @@ pub enum Fx {
     Squiggle { at: V },
     /// Look here.
     Here { at: V },
+    /// Not one step further.
+    Halt { at: V },
     Keycap { from: V, drift: V, label: String },
     Chevron { at: V, down: bool },
     Dust { at: V },
@@ -369,6 +374,7 @@ impl Mind {
                 Act::Check { .. } => "check",
                 Act::Tap { .. } => "tap",
                 Act::Show { .. } => "show",
+                Act::Cross { .. } => "cross",
                 Act::Wander { .. } => "wander",
                 Act::Carried => "carried",
                 Act::Leave => "leave",
@@ -734,7 +740,7 @@ impl Mind {
             && !matches!(self.travel, Some(Travel::Leap { .. }))
             && match &self.now {
                 None => true,
-                Some(Act::Goto(_) | Act::Wave | Act::Hop | Act::Say { .. } | Act::Home | Act::Click { .. } | Act::Type { .. } | Act::Key { .. } | Act::Perch { .. } | Act::Scroll { .. } | Act::Wander { .. } | Act::Check { .. } | Act::Tap { .. } | Act::Show { .. }) => true,
+                Some(Act::Goto(_) | Act::Wave | Act::Hop | Act::Say { .. } | Act::Home | Act::Click { .. } | Act::Type { .. } | Act::Key { .. } | Act::Perch { .. } | Act::Scroll { .. } | Act::Wander { .. } | Act::Check { .. } | Act::Tap { .. } | Act::Show { .. } | Act::Cross { .. }) => true,
                 _ => false,
             };
         if !on_foot || senses.fullscreen || self.on_web() {
@@ -1227,6 +1233,7 @@ impl Mind {
             Act::Check { to, topic } => self.tell(to, topic, dt, pointer),
             Act::Tap { word, to } => self.tap_word(word, to, dt, pointer),
             Act::Show { thing, to } => self.show(thing, to, dt, pointer),
+            Act::Cross { to, tries } => self.cross(to, tries, dt, pointer),
             Act::Wander { to, pace } => {
                 if self.wander(to, pace, dt) {
                     self.finish();
